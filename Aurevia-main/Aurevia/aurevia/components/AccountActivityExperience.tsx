@@ -24,6 +24,7 @@ export default function AccountActivityExperience(){
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState('');
   const [notice,setNotice]=useState('');
+  const [undoItems,setUndoItems]=useState<ActivityRecord[]>([]);
   const [search,setSearch]=useState('');
   const [statusFilter,setStatusFilter]=useState('');
   const [dateFrom,setDateFrom]=useState('');
@@ -33,7 +34,11 @@ export default function AccountActivityExperience(){
   const [busy,setBusy]=useState(false);
   const [offset,setOffset]=useState(0);
   const [logsVisible,setLogsVisible]=useState(false);
+  const [historyPreferenceKeyLoaded,setHistoryPreferenceKeyLoaded]=useState<string|null>(null);
   const latestRequest=useRef(0);
+  const historyPreferenceKey=session?.user?.id
+    ?`aurevia-account-history-visible:${session.user.id}:${session.user.accountMode||'REAL'}`
+    :null;
 
   const load=useCallback(async(showLoading=false,requestedOffset=0)=>{
     const requestId=++latestRequest.current;
@@ -54,16 +59,26 @@ export default function AccountActivityExperience(){
   },[category,dateFrom,dateTo,search,state,statusFilter]);
 
   useEffect(()=>{setData(null);setOffset(0);void load(true,0)},[load,session?.user?.accountMode]);
+  useEffect(()=>{
+    if(!historyPreferenceKey)return;
+    try{setLogsVisible(localStorage.getItem(historyPreferenceKey)!=='false')}
+    catch{setLogsVisible(true)}
+    setHistoryPreferenceKeyLoaded(historyPreferenceKey);
+  },[historyPreferenceKey]);
+  useEffect(()=>{
+    if(!historyPreferenceKey||historyPreferenceKeyLoaded!==historyPreferenceKey)return;
+    try{localStorage.setItem(historyPreferenceKey,String(logsVisible))}
+    catch(error){console.warn('Unable to persist account history visibility.',error instanceof Error?error.name:'UnknownError')}
+  },[historyPreferenceKey,historyPreferenceKeyLoaded,logsVisible]);
 
   function changeCategory(next:ActivityCategory){if(next!==category){setCategory(next);setError('');}}
   function toggleLoading(){setOffset(0);void load(true,0)}
   const recordKey=(item:ActivityRecord)=>`${item.source}:${item.id}`;
   const selectedItems=data?.data.items.filter(item=>selected.has(recordKey(item)))||[];
   function toggleSelected(item:ActivityRecord){const key=recordKey(item);setSelected(current=>{const next=new Set(current);if(next.has(key))next.delete(key);else next.add(key);return next;});}
-  async function manage(action:'archive'|'restore'|'hide'|'unhide'|'permanently-delete',items=selectedItems){
+  async function manage(action:'archive'|'restore'|'hide'|'unhide',items=selectedItems){
     if(!items.length||busy)return;
     if(action==='hide'&&!window.confirm(`Remove ${items.length} selected item${items.length===1?'':'s'} from your activity feed? This will not delete or change the underlying account records.`))return;
-    if(action==='permanently-delete'&&!window.confirm(`Permanently delete ${items.length} selected read notification${items.length===1?'':'s'}? Related account records and delivery history will not be deleted.`))return;
     setBusy(true);setError('');setNotice('');
     try{
       const response=await fetch('/api/activity/manage',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,items:items.map(item=>({source:item.source,id:item.id}))})});
@@ -71,6 +86,8 @@ export default function AccountActivityExperience(){
       if(!response.ok)throw new Error(result.error||'Unable to update account activity.');
       const failures=(result.results||[]).filter((item:{eligible:boolean})=>!item.eligible).length;
       setNotice(`${result.affected} item${result.affected===1?'':'s'} updated.${failures?` ${failures} protected or unavailable item${failures===1?' was':'s were'} not changed.`:''}`);
+      setUndoItems(action==='hide'?items.filter((_,index)=>result.results?.[index]?.eligible):[]);
+      setSelected(new Set());
       setOffset(0);await load(true,0);
     }catch(exception){setError(exception instanceof Error?exception.message:'Unable to update account activity.');}
     finally{setBusy(false)}
@@ -89,7 +106,7 @@ export default function AccountActivityExperience(){
   }
   const displayValues=(data?.data.items||[]).filter(item=>item.source!=='notification'&&(item.source!=='ledger'||item.asset==='USD')&&(item.source!=='order'||Number(item.details.filledQuantity)>0)).slice(0,5).map(item=>({label:item.action,amount:item.amount}));
   const groupedActivity=groupByLocalDate(data?.data.items||[]);
-  const activityRows=groupedActivity.map(group=><div className="activity-date-group" key={group.key}><h3>{group.label}</h3><span>{group.items.length} {group.items.length===1?'entry':'entries'}</span>{group.items.map(item=><ActivityRow key={`${item.source}:${item.id}`} item={item} selected={selected.has(recordKey(item))} onSelect={()=>toggleSelected(item)}/>)}</div>);
+  const activityRows=groupedActivity.map(group=><div className="activity-date-group" key={group.key}><h3>{group.label}</h3><span>{group.items.length} {group.items.length===1?'entry':'entries'}</span>{group.items.map(item=><ActivityRow key={`${item.source}:${item.id}`} item={item} selected={selected.has(recordKey(item))} onSelect={()=>toggleSelected(item)} onHide={()=>void manage('hide',[item])} busy={busy}/>)}</div>);
 
   return <><Nav/><main className="account-page activity-page">
     <header className="account-heading"><div><span className="account-kicker">AUDITABLE ACTIVITY · {session?.user?.accountMode||'ACCOUNT'}</span><h1>Account activity</h1></div><div className="flex items-center gap-2"><span className={`status-pill ${session?.user?.accountMode==='REAL'?'mode-real':'mode-demo'}`}>{session?.user?.accountMode||'ACCOUNT'}</span><button className="icon-action" type="button" aria-label="Refresh account activity" onClick={toggleLoading} disabled={loading}><RefreshCw size={15} className={loading?'animate-spin':''}/></button></div></header>
@@ -107,22 +124,23 @@ export default function AccountActivityExperience(){
       <div className="activity-action-bar">
         <button type="button" className="button-secondary" disabled={!selectedItems.length||busy} onClick={()=>void manage(state==='archived'?'restore':'archive')}><Archive size={14}/>{state==='archived'?'Restore selected':'Archive selected'}</button>
         <button type="button" className="button-secondary" disabled={!selectedItems.length||busy} onClick={()=>void manage(state==='hidden'?'restore':'hide')}><Trash2 size={14}/>{state==='hidden'?'Restore to feed':'Remove from feed'}</button>
-        {selectedItems.length>0&&selectedItems.every(item=>item.source==='notification'&&item.permanentDeletionAllowed)&&<button type="button" className="button-secondary" disabled={busy} onClick={()=>void manage('permanently-delete')}><Trash2 size={14}/>Delete selected notifications</button>}
         <span className="activity-action-spacer"/>
         {selectedItems.length>0&&<span className="activity-selection-count">{selectedItems.length} selected · protected records are retained</span>}
         <button type="button" className="button-secondary activity-clear-button" disabled={busy} onClick={()=>void clearHistory()}><Trash2 size={14}/>Clear eligible history</button>
       </div>
-      {notice&&<p className="mt-3 text-sm text-profit" role="status">{notice}</p>}
+      {notice&&<p className="mt-3 text-sm text-profit" role="status">{notice}{undoItems.length>0&&<> · <button type="button" className="underline" disabled={busy} onClick={()=>void manage('restore',undoItems)}>Undo</button></>} · <Link className="underline" href="/deleted-items">Open Delete Station</Link></p>}
     </section>
     <section className="account-panel card mt-4 overflow-hidden activity-records">
-      <div className="account-panel-title px-4 pt-4 activity-records-heading"><div><span className="activity-records-kicker">ACCOUNT LEDGER</span><h2>{data?.categoryLabel||activityCategoryLabel(category)}</h2><p className="account-panel-subtitle">{data?`${data.data.total} recorded entries`:'Activity history'}</p></div><div className="flex items-center gap-2"><span className={`status-pill ${data?.accountMode==='REAL'?'mode-real':'mode-demo'}`}>{data?.accountMode||'ACCOUNT'}</span><button type="button" className="button-secondary" aria-expanded={logsVisible} onClick={()=>setLogsVisible(value=>!value)}>{logsVisible?'Hide records':'View records'}</button></div></div>
-      {logsVisible&&<>{loading&&!data?<div className="account-empty" role="status">Loading activity…</div>:data?.data.items.length?<div className="activity-feed">{activityRows}</div>:<div className="account-empty activity-empty"><Activity size={22} aria-hidden="true"/><p>No activity matches this filter.</p></div>}
-      {data&&<div className="activity-pagination"><span>Page {Math.floor(offset/5)+1} · {data.data.total} records</span><div className="flex gap-2"><button type="button" className="button-secondary" onClick={()=>{const next=Math.max(0,offset-5);setOffset(next);void load(false,next)}} disabled={loading||offset===0}><ArrowLeft size={13}/>Previous</button><button type="button" className="button-secondary" onClick={()=>{const next=offset+5;setOffset(next);void load(false,next)}} disabled={loading||!data.data.hasMore}>Next<ArrowRight size={13}/></button></div></div>}</>}
+      <div className="account-panel-title px-4 pt-4 activity-records-heading"><div><span className="activity-records-kicker">ACCOUNT LEDGER</span><h2>{data?.categoryLabel||activityCategoryLabel(category)}</h2><p className="account-panel-subtitle">{data?`${data.data.total} recorded entries`:'Activity history'}</p></div><div className="flex items-center gap-2"><span className={`status-pill ${data?.accountMode==='REAL'?'mode-real':'mode-demo'}`}>{data?.accountMode||'ACCOUNT'}</span><button type="button" className="button-secondary" aria-expanded={logsVisible} aria-controls="account-history-list" onClick={()=>setLogsVisible(value=>!value)}>{logsVisible?'Hide History':'Show History'}</button><Link className="button-secondary" href="/deleted-items"><Trash2 size={14}/>Delete Station</Link></div></div>
+      {logsVisible&&<div id="account-history-list">
+        {loading&&!data?<div className="account-empty" role="status">Loading activity…</div>:data?.data.items.length?<div className="activity-feed">{activityRows}</div>:<div className="account-empty activity-empty"><Activity size={22} aria-hidden="true"/><p>No activity matches this filter.</p></div>}
+        {data&&<div className="activity-pagination"><span>Page {Math.floor(offset/5)+1} · {data.data.total} records</span><div className="flex gap-2"><button type="button" className="button-secondary" onClick={()=>{const next=Math.max(0,offset-5);setOffset(next);void load(false,next)}} disabled={loading||offset===0}><ArrowLeft size={13}/>Previous</button><button type="button" className="button-secondary" onClick={()=>{const next=offset+5;setOffset(next);void load(false,next)}} disabled={loading||!data.data.hasMore}>Next<ArrowRight size={13}/></button></div></div>}
+      </div>}
     </section>
   </main></>;
 }
 
-function ActivityRow({item,selected,onSelect}:{item:ActivityRecord;selected:boolean;onSelect:()=>void}){
+function ActivityRow({item,selected,onSelect,onHide,busy}:{item:ActivityRecord;selected:boolean;onSelect:()=>void;onHide:()=>void;busy:boolean}){
   const {formatUsd:formatDisplayUsd}=useDisplayCurrency();
   const Icon=activityIcon(item.category);
   const positive=item.pnl!==null&&Number(item.pnl)>=0;
@@ -132,7 +150,7 @@ function ActivityRow({item,selected,onSelect}:{item:ActivityRecord;selected:bool
   const pnl=item.pnl===null?null:formatDisplayUsd(Math.abs(Number(item.pnl)));
   const hasVisibilityState=item.archivedAt||item.hidden;
   const isNotification=item.source==='notification';
-  return <article className="activity-feed-row activity-managed-row"><label className="flex items-center"><input type="checkbox" checked={selected} onChange={onSelect} disabled={item.source==='audit'} aria-label={`Select ${item.action}`}/></label><span className={`activity-icon activity-${item.category}`}><Icon size={16} aria-hidden="true"/></span><div className="activity-feed-main"><div><b>{item.action}</b><span>{item.asset}</span>{item.side&&<em>{item.side}</em>}{item.adminInitiated&&<small>ADMIN-INITIATED</small>}{hasVisibilityState&&<small>{item.hidden?'REMOVED FROM FEED':'ARCHIVED'}</small>}{item.permanentDeletionAllowed&&<small>ELIGIBLE FOR PERMANENT DELETION</small>}</div><p>{item.sourceLabel} · {statusLabel(item.status)}</p><details><summary>Details</summary><dl>{!isNotification&&<><Detail label="Amount" value={amount}/><Detail label="Quantity" value={item.quantity}/><Detail label="Price" value={price}/></>}<Detail label="Status" value={item.status}/><Detail label="Source" value={item.sourceLabel}/>{isNotification&&typeof item.details.message==='string'&&<Detail label="Message" value={item.details.message}/>}<Detail label="Retention" value={item.protectionReason||'Financial and business records are retained.'}/>{pnl!==null&&<Detail label="P/L" value={pnl}/>}</dl></details></div><div className="activity-feed-meta"><time dateTime={item.timestamp}>{formatTime(item.timestamp)}</time><b className={positive?'text-profit':item.pnl===null?'':'text-loss'}>{pnl===null?'':`${positive?'+':'−'}${pnl}`}</b><Link href={item.link} aria-label={`Open ${item.action} details`}><ArrowUpRight size={14}/></Link></div></article>;
+  return <article className="activity-feed-row activity-managed-row"><label className="flex items-center"><input type="checkbox" checked={selected} onChange={onSelect} disabled={item.source==='audit'} aria-label={`Select ${item.action}`}/></label><span className={`activity-icon activity-${item.category}`}><Icon size={16} aria-hidden="true"/></span><div className="activity-feed-main"><div><b>{item.action}</b><span>{item.asset}</span>{item.side&&<em>{item.side}</em>}{item.adminInitiated&&<small>ADMIN-INITIATED</small>}{hasVisibilityState&&<small>{item.hidden?'REMOVED FROM FEED':'ARCHIVED'}</small>}</div><p>{item.sourceLabel} · {statusLabel(item.status)}</p><details><summary>Details</summary><dl>{!isNotification&&<><Detail label="Amount" value={amount}/><Detail label="Quantity" value={item.quantity}/><Detail label="Price" value={price}/></>}<Detail label="Status" value={item.status}/><Detail label="Source" value={item.sourceLabel}/>{isNotification&&typeof item.details.message==='string'&&<Detail label="Message" value={item.details.message}/>}<Detail label="Retention" value={item.protectionReason||'Financial and business records are retained.'}/>{pnl!==null&&<Detail label="P/L" value={pnl}/>}</dl></details></div><div className="activity-feed-meta"><time dateTime={item.timestamp}>{formatTime(item.timestamp)}</time><b className={positive?'text-profit':item.pnl===null?'':'text-loss'}>{pnl===null?'':`${positive?'+':'−'}${pnl}`}</b><Link href={item.link} aria-label={`Open ${item.action} details`}><ArrowUpRight size={14}/></Link>{item.source!=='audit'&&<button type="button" className="icon-action" disabled={busy} onClick={onHide} aria-label={`Move ${item.action} to Delete Station`} title="Move to Delete Station"><Trash2 size={14}/></button>}</div></article>;
 }
 
 function Detail({label,value}:{label:string;value:string}){return <div><dt>{label}</dt><dd>{value}</dd></div>}

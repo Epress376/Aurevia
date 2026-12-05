@@ -56,11 +56,17 @@ const coinGeckoIdRequests=new Map<string,Promise<string|null>>();
 const COINGECKO_MIN_REQUEST_INTERVAL_MS=2_500;
 const COINGECKO_RATE_LIMIT_FALLBACK_MS=60_000;
 const COINGECKO_MAX_RATE_LIMIT_COOLDOWN_MS=5*60_000;
+const FREE_PROVIDER_MAX_COOLDOWN_MS=15*60_000;
+const freeProviderCooldowns=new Map<string,{until:number;failures:number}>();
 const coinGeckoResponseCache=new Map<string,{value:unknown;expiresAt:number}>();
 const coinGeckoResponseRequests=new Map<string,Promise<unknown|null>>();
 let coinGeckoRequestQueue:Promise<void>=Promise.resolve();
 let coinGeckoNextRequestAt=0;
 let coinGeckoRateLimitedUntil=0;
+
+export function resetFreeProviderCooldownsForTests(){
+	freeProviderCooldowns.clear();
+}
 
 function quoteTimestamp(value:unknown,multiplier=1){
 	if(typeof value!=='number'||!Number.isFinite(value)||value<=0)return null;
@@ -79,11 +85,19 @@ function dateOnlyTimestamp(value:unknown){
 }
 
 const CRYPTO_BINANCE: Record<string, string> = {
-	BTC: 'BTCUSDT', BTCUSD: 'BTCUSDT', 'BTC-USD': 'BTCUSDT',
-	ETH: 'ETHUSDT', ETHUSD: 'ETHUSDT', 'ETH-USD': 'ETHUSDT',
-	SOL: 'SOLUSDT', XRP: 'XRPUSDT', DOGE: 'DOGEUSDT', ADA: 'ADAUSDT',
-	AVAX: 'AVAXUSDT', LINK: 'LINKUSDT', LTC: 'LTCUSDT', MATIC: 'MATICUSDT',
-	DOT: 'DOTUSDT', BNB: 'BNBUSDT', SHIB: 'SHIBUSDT',
+	BTCUSDT: 'BTCUSDT',
+	ETHUSDT: 'ETHUSDT',
+	SOLUSDT: 'SOLUSDT',
+	XRPUSDT: 'XRPUSDT',
+	DOGEUSDT: 'DOGEUSDT',
+	ADAUSDT: 'ADAUSDT',
+	AVAXUSDT: 'AVAXUSDT',
+	LINKUSDT: 'LINKUSDT',
+	LTCUSDT: 'LTCUSDT',
+	MATICUSDT: 'MATICUSDT',
+	DOTUSDT: 'DOTUSDT',
+	BNBUSDT: 'BNBUSDT',
+	SHIBUSDT: 'SHIBUSDT',
 };
 
 const CRYPTO_COINGECKO: Record<string, string> = {
@@ -225,8 +239,39 @@ function normalizeSymbol(symbol: string) {
 	return symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
+function providerCooldownKey(url:string,headers:Record<string,string>){
+	const credential=Object.entries(headers).find(([name])=>/authorization|api.?key|token/i.test(name))?.[1]||'public';
+	return `${new URL(url).hostname}:${createHash('sha256').update(credential).digest('hex')}`;
+}
+
+function providerRetryAfter(response:Response){
+	const value=response.headers.get('retry-after')?.trim();
+	if(!value)return 0;
+	const seconds=Number(value);
+	const delay=Number.isFinite(seconds)?seconds*1000:Date.parse(value)-Date.now();
+	return Number.isFinite(delay)&&delay>0?Math.min(delay,FREE_PROVIDER_MAX_COOLDOWN_MS):0;
+}
+
+function setFreeProviderCooldown(key:string,retryAfterMs=0){
+	const current=freeProviderCooldowns.get(key);
+	const failures=(current?.failures??0)+1;
+	const exponential=Math.min(30_000*2**Math.min(failures-1,4),FREE_PROVIDER_MAX_COOLDOWN_MS);
+	freeProviderCooldowns.set(key,{
+		failures,
+		until:Date.now()+Math.max(retryAfterMs,exponential),
+	});
+	if(freeProviderCooldowns.size>100){
+		const oldest=freeProviderCooldowns.keys().next().value;
+		if(oldest!==undefined)freeProviderCooldowns.delete(oldest);
+	}
+}
+
 async function fetchJson(url: string, timeoutMs = 2_000, headers:Record<string,string>={}): Promise<unknown | null> {
 	if(process.env.AUREVIA_E2E_DISABLE_EXTERNAL_MARKET_DATA==='1')return null;
+	let cooldownKey:string;
+	try{cooldownKey=providerCooldownKey(url,headers)}catch{return null}
+	const cooldown=freeProviderCooldowns.get(cooldownKey);
+	if(cooldown&&cooldown.until>Date.now())return null;
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
 	try {
@@ -239,12 +284,19 @@ async function fetchJson(url: string, timeoutMs = 2_000, headers:Record<string,s
 			},
 			cache: 'no-store',
 		});
-		if (!response.ok) return null;
+		if (!response.ok) {
+			if(response.status===429||response.status===401||response.status===403||response.status>=500){
+				setFreeProviderCooldown(cooldownKey,providerRetryAfter(response));
+			}
+			return null;
+		}
+		freeProviderCooldowns.delete(cooldownKey);
 		const type = response.headers.get('content-type') || '';
 		if (type.includes('json')) return await response.json();
 		const text = await response.text();
 		try { return JSON.parse(text); } catch { return text; }
 	} catch {
+		setFreeProviderCooldown(cooldownKey);
 		return null;
 	} finally {
 		clearTimeout(timer);
@@ -266,6 +318,10 @@ function classifyMassiveHttpFailure(status:number,responseBody:string){
 
 async function fetchMassiveJson(url:string,apiKey:string,symbol:string):Promise<unknown|null>{
 	if(process.env.AUREVIA_E2E_DISABLE_EXTERNAL_MARKET_DATA==='1')return null;
+	const headers={Authorization:`Bearer ${apiKey}`};
+	const cooldownKey=providerCooldownKey(url,headers);
+	const cooldown=freeProviderCooldowns.get(cooldownKey);
+	if(cooldown&&cooldown.until>Date.now())return null;
 	const controller=new AbortController();
 	const timer=setTimeout(()=>controller.abort(),2_000);
 	try{
@@ -274,12 +330,15 @@ async function fetchMassiveJson(url:string,apiKey:string,symbol:string):Promise<
 			headers:{
 				Accept:'application/json',
 				'User-Agent':'AureviaExchange/1.0 (platform market-data)',
-				Authorization:`Bearer ${apiKey}`,
+				...headers,
 			},
 			cache:'no-store',
 		});
 		if(!response.ok){
 			const responseBody=await response.text();
+			if(response.status===429||response.status===401||response.status===403||response.status>=500){
+				setFreeProviderCooldown(cooldownKey,providerRetryAfter(response));
+			}
 			console.warn('[market-data] Massive provider request failed.',{
 				provider:'Massive',
 				symbol,
@@ -288,15 +347,18 @@ async function fetchMassiveJson(url:string,apiKey:string,symbol:string):Promise<
 			});
 			return null;
 		}
+		freeProviderCooldowns.delete(cooldownKey);
 		try{
 			return await response.json();
 		}catch{
+			setFreeProviderCooldown(cooldownKey);
 			console.warn('[market-data] Massive provider returned invalid JSON.',{
 				provider:'Massive',symbol,errorCode:'INVALID_PROVIDER_RESPONSE',
 			});
 			return null;
 		}
 	}catch{
+		setFreeProviderCooldown(cooldownKey);
 		console.warn('[market-data] Massive provider request failed.',{
 			provider:'Massive',symbol,errorCode:'REQUEST_FAILED',
 		});
@@ -374,7 +436,7 @@ export async function getFreeMarketTopOfBook(
 	providers:FreeMarketProviderConfig={},
 ):Promise<FreeTopOfBook|null>{
 	if(asset.type==='CRYPTO'){
-		return topOfBookBinance(normalizeSymbol(asset.id),providers.binanceApiKey);
+		return topOfBookBinance(normalizeSymbol(asset.ticker),providers.binanceApiKey);
 	}
 	if(asset.type==='STOCK'){
 		return topOfBookMassive(asset.ticker,providers.massiveApiKey,providers.massiveApiBaseUrl);
@@ -632,7 +694,7 @@ export async function probeFreeMarketProviders(
 	providers:Pick<FreeMarketProviderConfig,'coingeckoApiKey'>={},
 ): Promise<FreeMarketProviderProbe[]> {
 	const probes: Array<{source: string; symbol: string; run: () => Promise<FreeQuote | null>}> = [
-		{source: 'Binance', symbol: 'BTC', run: () => quoteBinance('BTC')},
+		{source: 'Binance', symbol: 'BTC/USDT', run: () => quoteBinance('BTCUSDT')},
 		{source: 'CoinGecko', symbol: 'ETH', run: () => quoteCoinGecko('ETH',providers.coingeckoApiKey)},
 		{source: 'Frankfurter', symbol: 'EURUSD', run: () => quoteFrankfurter('EURUSD')},
 		{source: 'Yahoo Finance', symbol: 'SPX', run: () => quoteYahoo('SPX')},

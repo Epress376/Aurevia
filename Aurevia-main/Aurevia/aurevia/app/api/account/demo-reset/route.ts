@@ -5,7 +5,7 @@ import {z,ZodError} from 'zod';
 import {requireUser} from '@/lib/auth';
 import {db} from '@/lib/db';
 import {balance,ensureSystemAccount,ensureUserLedger,initializeDemoAccount,postDoubleEntry} from '@/lib/ledger';
-import {closeSimulatedPositionTx} from '@/lib/orders';
+import {closeSimulatedPositionTx,resolveExecutionQuote} from '@/lib/orders';
 import {createNotification} from '@/lib/notifications';
 import {rateLimit} from '@/lib/rate-limit';
 
@@ -15,8 +15,19 @@ const refundableStatuses=[InvestmentStatus.PENDING_APPROVAL,InvestmentStatus.APP
 export async function POST(request:Request){
  try{
   const user=await requireUser();
-    schema.parse(await request.json());
+  schema.parse(await request.json());
   rateLimit(`demo-reset:${user.id}`,2,24*60*60_000);
+  const resetOwner=await db.user.findUnique({where:{id:user.id},select:{accountMode:true,status:true,role:true}});
+  if(!resetOwner||resetOwner.status!=='ACTIVE'||resetOwner.role!=='USER')throw new Error('ACCOUNT_UNAVAILABLE');
+  if(resetOwner.accountMode!==AccountMode.DEMO)throw new Error('DEMO_MODE_REQUIRED');
+  const positionsToClose=await db.position.findMany({
+   where:{userId:user.id,accountMode:AccountMode.DEMO,status:PositionStatus.OPEN},
+   include:{instrument:{select:{symbol:true}}},
+  });
+  const positionQuotes=new Map(await Promise.all(positionsToClose.map(async position=>[
+   position.id,
+   await resolveExecutionQuote(position.instrument.symbol,position.side==='BUY'?'SELL':'BUY'),
+  ] as const)));
   const result=await db.$transaction(async tx=>{
    const accountOwner=await tx.user.findUnique({where:{id:user.id},select:{accountMode:true,status:true,role:true}});
    if(!accountOwner||accountOwner.status!=='ACTIVE'||accountOwner.role!=='USER')throw new Error('ACCOUNT_UNAVAILABLE');
@@ -42,7 +53,11 @@ export async function POST(request:Request){
    }
 
    const positions=await tx.position.findMany({where:{userId:user.id,accountMode:AccountMode.DEMO,status:PositionStatus.OPEN},select:{id:true}});
-   for(const position of positions)await closeSimulatedPositionTx(tx,user.id,position.id);
+   for(const position of positions){
+    const quote=positionQuotes.get(position.id);
+    if(!quote)throw new Error('MARKET_QUOTE_UNAVAILABLE');
+    await closeSimulatedPositionTx(tx,user.id,position.id,user.id,AccountMode.DEMO,quote);
+   }
    const account=await ensureUserLedger(tx,user.id,AccountMode.DEMO,'USD');
    const currentBalance=await balance(tx,account.id);
    const difference=account.startingBalance.minus(currentBalance);
@@ -62,6 +77,7 @@ export async function POST(request:Request){
   if(error instanceof Error&&error.message==='RATE_LIMITED')return NextResponse.json({error:'Too many reset attempts. Try again tomorrow.'},{status:429});
   if(error instanceof Error&&error.message==='ACCOUNT_UNAVAILABLE')return NextResponse.json({error:'This account is unavailable.'},{status:403});
   if(error instanceof Error&&['DEMO_MODE_REQUIRED','DEMO_RESET_STATE_CHANGED'].includes(error.message))return NextResponse.json({error:error.message.replaceAll('_',' ').toLowerCase()},{status:409});
+  if(error instanceof Error&&['MARKET_QUOTE_UNAVAILABLE','STALE_MARKET_QUOTE'].includes(error.message))return NextResponse.json({error:'A fresh external market quote is required to close open positions during reset.'},{status:503,headers:{'Cache-Control':'private, no-store'}});
   return NextResponse.json({error:'Unable to reset the DEMO portfolio.'},{status:503});
  }
 }

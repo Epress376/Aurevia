@@ -8,8 +8,6 @@ import {calculateAllocationPercentages,instrumentAssetCategory} from '@/lib/port
 import {getAccountTier,getTierProfileRequirements} from '@/lib/production-policy';
 import {synchronizeCompletedProfileTier} from '@/lib/tier-progression';
 import {jsonSafe} from '@/lib/serializers';
-import {MARKET_ASSETS} from '@/lib/live-market';
-import {getInternalInstrumentSymbols} from '@/lib/internal-market-data';
 import {simulatedInvestmentSettlement} from '@/lib/investment-policy';
 import {LEGACY_EXTERNAL_PROVIDER} from '@/lib/bitcoin-funding';
 import {getWalletBackedPaperInstrumentIds} from '@/lib/paper-ledger-reconciliation';
@@ -87,7 +85,7 @@ export async function GET(){
 			optionalDashboardData('market instruments',()=>db.instrument.findMany({where:{enabled:true},select:{id:true,symbol:true}}),[],partialData),
 		]);
 		const internalMarketInstruments=instruments.flatMap(instrument=>{
-			const asset=MARKET_ASSETS.find(item=>getInternalInstrumentSymbols(item.id).includes(instrument.symbol));
+			const asset=getMarketAssetForTradingSymbol(instrument.symbol);
 			return asset?[{assetId:asset.id,instrumentId:instrument.id}]:[];
 		});
 
@@ -101,7 +99,7 @@ export async function GET(){
 			:positions;
 		const unreconciledPaperPositionCount=positions.filter(position=>position.providerName===LEGACY_EXTERNAL_PROVIDER&&!walletBackedPaperInstrumentIds.has(position.instrumentId)).length;
 		const marketMarks=new Map<string,Prisma.Decimal>();
-		if(mode===AccountMode.REAL&&valuationPositions.length){
+		if(valuationPositions.length){
 			const configuration=getServerConfiguration();
 			const marketProviders=getAdditionalMarketProviderKeys(configuration.marketData);
 			const instruments=[...new Map(valuationPositions.map(position=>[position.instrumentId,position.instrument])).entries()];
@@ -110,22 +108,16 @@ export async function GET(){
 				if(!asset)return null;
 				try{
 					const quote=await getMarketQuoteWithFallback(asset,marketProviders);
-					if((!isExternalMarketDataSource(quote.source)&&quote.source!=='Aurevia Internal')||quote.isStale)return null;
+					if(!isExternalMarketDataSource(quote.source)||quote.isStale)return null;
 					return {instrumentId,price:new Prisma.Decimal(quote.price)};
 				}catch{return null;}
 			}));
 			for(const quote of quotes)if(quote)marketMarks.set(quote.instrumentId,quote.price);
 		}
-		const currentMarksAvailable=mode===AccountMode.DEMO||valuationPositions.every(position=>marketMarks.has(position.instrumentId));
-		const positionValue=mode===AccountMode.DEMO
-			?positions.reduce((sum,position)=>sum.plus(position.instrument.price.mul(position.quantity)),new Prisma.Decimal(0))
-			:currentMarksAvailable?valuationPositions.reduce((sum,position)=>sum.plus(position.quantity.mul(marketMarks.get(position.instrumentId)??0)),new Prisma.Decimal(0)):null;
-		const unrealizedPnl=mode===AccountMode.DEMO
-			?positions.reduce((sum,position)=>{
-				const direction=position.side==='BUY'?1:-1;
-				return sum.plus(position.entryPrice.mul(-direction).plus(position.instrument.price.mul(direction)).mul(position.quantity));
-			},new Prisma.Decimal(0))
-			:currentMarksAvailable?valuationPositions.reduce((sum,position)=>{
+		const currentMarksAvailable=valuationPositions.every(position=>marketMarks.has(position.instrumentId));
+		const positionValue=currentMarksAvailable
+			?valuationPositions.reduce((sum,position)=>sum.plus(position.quantity.mul(marketMarks.get(position.instrumentId)??0)),new Prisma.Decimal(0)):null;
+		const unrealizedPnl=currentMarksAvailable?valuationPositions.reduce((sum,position)=>{
 				const currentPrice=marketMarks.get(position.instrumentId)??new Prisma.Decimal(0);
 				const direction=position.side==='BUY'?1:-1;
 				return sum.plus(position.entryPrice.mul(-direction).plus(currentPrice.mul(direction)).mul(position.quantity));
@@ -135,7 +127,7 @@ export async function GET(){
 		const allocationValues=new Map<string,Prisma.Decimal>();
 		if(activeBalance.gt(0))allocationValues.set('Cash',activeBalance);
 		for(const position of valuationPositions){
-			const price=mode===AccountMode.DEMO?position.instrument.price:marketMarks.get(position.instrumentId);
+			const price=marketMarks.get(position.instrumentId);
 			if(!price)continue;
 			const category=instrumentAssetCategory(position.instrument);
 			allocationValues.set(category,(allocationValues.get(category)??new Prisma.Decimal(0)).plus(price.mul(position.quantity)));
@@ -177,8 +169,8 @@ export async function GET(){
 				side:position.side,
 				quantity:position.quantity,
 				entryPrice:position.entryPrice,
-				currentPrice:mode===AccountMode.DEMO?position.instrument.price:walletBackedPaperInstrumentIds.has(position.instrumentId)||position.providerName!==LEGACY_EXTERNAL_PROVIDER?marketMarks.get(position.instrumentId)??null:null,
-				marketValue:mode===AccountMode.DEMO?position.instrument.price.mul(position.quantity):walletBackedPaperInstrumentIds.has(position.instrumentId)||position.providerName!==LEGACY_EXTERNAL_PROVIDER?marketMarks.get(position.instrumentId)?.mul(position.quantity)??null:null,
+				currentPrice:walletBackedPaperInstrumentIds.has(position.instrumentId)||position.providerName!==LEGACY_EXTERNAL_PROVIDER?marketMarks.get(position.instrumentId)??null:null,
+				marketValue:walletBackedPaperInstrumentIds.has(position.instrumentId)||position.providerName!==LEGACY_EXTERNAL_PROVIDER?marketMarks.get(position.instrumentId)?.mul(position.quantity)??null:null,
 				openedAt:position.openedAt,
 				instrument:{symbol:position.instrument.symbol,name:position.instrument.name},
 			})),
@@ -199,7 +191,7 @@ export async function GET(){
 			internalMarketInstruments,
 			limitations:{
 				balances:'Separate USD ledger balances for DEMO and REAL; never combined.',
-				portfolio:mode===AccountMode.DEMO?'DEMO cash and practice positions valued at internal reference prices.':'Cash, currently valued positions, and active investment principal.',
+				portfolio:'Account cash, external-market-valued positions when current quotes are available, and active investment principal.',
 				realExecution:'REAL account orders use Aurevia wallet-funded internal simulated execution. New orders are not sent to an external exchange; historical provider-linked records remain available for reconciliation.',
 			},
 		}),{headers:{'Cache-Control':'private, no-store'}});

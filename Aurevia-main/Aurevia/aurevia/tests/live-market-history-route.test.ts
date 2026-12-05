@@ -35,12 +35,12 @@ describe('market history route',()=>{
 		);
 	});
 
-	it('accepts a trading symbol as well as a catalogue id',async()=>{
+	it('rejects generated internal history instead of returning it as market candles',async()=>{
 		mocks.getHistory.mockResolvedValue({source:'Aurevia Internal',candles});
 		const response=await GET(request('BTC/USD'),{params:Promise.resolve({symbol:'BTC%2FUSD'})});
 
-		expect(response.status).toBe(200);
-		expect(await response.json()).toMatchObject({source:'Aurevia Internal',candles});
+		expect(response.status).toBe(503);
+		expect(await response.json()).toMatchObject({source:'Unavailable',candles:[]});
 		expect(mocks.getHistory).toHaveBeenCalledWith(
 			expect.objectContaining({id:'BTC'}),'1d',expect.objectContaining({twelveDataApiKey:'server-key'}),
 		);

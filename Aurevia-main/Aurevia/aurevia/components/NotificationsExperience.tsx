@@ -2,6 +2,8 @@
 
 import {useCallback,useEffect,useState} from 'react';
 import {useRouter} from 'next/navigation';
+import Link from 'next/link';
+import {useSession} from 'next-auth/react';
 import {Activity,Archive,Bell,Check,CheckCheck,CircleDollarSign,Info,LifeBuoy,Megaphone,RefreshCw,Search,ShieldCheck,Trash2,Undo2,UserRound,WalletCards} from 'lucide-react';
 import Nav from '@/components/Nav';
 import AureviaLoading from '@/components/AureviaLoading';
@@ -25,6 +27,7 @@ const notificationCategories=[
 
 export default function NotificationsExperience(){
 	const router=useRouter();
+	const {data:session}=useSession();
 	const {translate}=useLocale();
 	const [data,setData]=useState<NotificationResponse>({notifications:[],unreadCount:0});
 	const [loading,setLoading]=useState(true);
@@ -33,6 +36,10 @@ export default function NotificationsExperience(){
 	const [state,setState]=useState<'active'|'archived'>('active');
 	const [category,setCategory]=useState('All activity');
 	const [search,setSearch]=useState('');
+	const [historyVisible,setHistoryVisible]=useState(true);
+	const [historyPreferenceLoaded,setHistoryPreferenceLoaded]=useState(false);
+	const [undoNotification,setUndoNotification]=useState<NotificationItem|null>(null);
+	const [notice,setNotice]=useState('');
 
 	const load=useCallback(async()=>{
 		setLoading(true);setError('');
@@ -41,6 +48,20 @@ export default function NotificationsExperience(){
 		finally{setLoading(false)}
 	},[state]);
 	useEffect(()=>{void load()},[load]);
+	useEffect(()=>{
+		const userId=session?.user?.id;
+		if(!userId)return;
+		const key=`aurevia-notification-history-visible:${userId}`;
+		try{setHistoryVisible(localStorage.getItem(key)!=='false')}
+		catch{setHistoryVisible(true)}
+		setHistoryPreferenceLoaded(true);
+	},[session?.user?.id]);
+	useEffect(()=>{
+		const userId=session?.user?.id;
+		if(!userId||!historyPreferenceLoaded)return;
+		try{localStorage.setItem(`aurevia-notification-history-visible:${userId}`,String(historyVisible))}
+		catch(error){console.warn('Unable to persist notification history visibility.',error instanceof Error?error.name:'UnknownError')}
+	},[historyPreferenceLoaded,historyVisible,session?.user?.id]);
 
 	async function mark(action:NotificationAction){
 		if(busy)return;setBusy(true);setError('');
@@ -48,11 +69,24 @@ export default function NotificationsExperience(){
 		catch(exception){setError(exception instanceof Error?exception.message:'Unable to update notifications.')}
 		finally{setBusy(false)}
 	}
-	async function permanentlyDelete(item:NotificationItem){
-		if(!item.isRead||!window.confirm(`Permanently delete the read notification “${item.title}”? This does not delete the related account record.`))return;
+	async function moveToDeleteStation(item:NotificationItem){
+		if(!item.isRead||!window.confirm(`Move “${item.title}” to your Delete Station? The notification and related account records will be retained.`))return;
 		setBusy(true);setError('');
-		try{const response=await fetch('/api/notifications',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({ids:[item.id]})});const result=await response.json();if(!response.ok)throw new Error(result.error||'Unable to delete notification.');setData(current=>({...current,notifications:current.notifications.filter(candidate=>candidate.id!==item.id)}))}
-		catch(exception){setError(exception instanceof Error?exception.message:'Unable to delete notification.')}
+		try{const response=await fetch('/api/notifications',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({ids:[item.id]})});const result=await response.json();if(!response.ok)throw new Error(result.error||'Unable to move notification.');setData(current=>({...current,notifications:current.notifications.filter(candidate=>candidate.id!==item.id)}));setUndoNotification(item);setNotice('Moved to Delete Station. The original notification remains available to restore.')}
+		catch(exception){setError(exception instanceof Error?exception.message:'Unable to move notification.')}
+		finally{setBusy(false)}
+	}
+	async function undoMove(){
+		if(!undoNotification||busy)return;
+		setBusy(true);setError('');
+		try{
+			const response=await fetch('/api/activity/manage',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'restore',items:[{source:'notification',id:undoNotification.id}]})});
+			const result=await response.json();
+			if(!response.ok||result.affected!==1)throw new Error(result.error||'Unable to restore notification.');
+			setUndoNotification(null);
+			setNotice('Notification restored to your inbox.');
+			await load();
+		}catch(exception){setError(exception instanceof Error?exception.message:'Unable to restore notification.')}
 		finally{setBusy(false)}
 	}
 
@@ -74,9 +108,10 @@ export default function NotificationsExperience(){
 			<div className="notifications-overview-stats"><div><span>In this view</span><b>{loading?'—':data.notifications.length}</b><small>{state==='active'?'Inbox notifications':'Archived notifications'}</small></div><div><span>Unread</span><b>{loading?'—':unreadInView}</b><small>{state==='active'?'Ready for your attention':'In this archive'}</small></div></div>
 		</section>
 		{error&&<p className="mb-3 text-sm text-loss" role="alert">{error}</p>}
-		<section className="account-panel card p-5 notifications-panel"><div className="account-panel-title notifications-panel-title"><div><h2><Bell size={17} className="gold"/> {translate('notificationHistory')}</h2><p className="account-panel-subtitle">{data.unreadCount?translate('unreadCount',{count:data.unreadCount}):translate('allCaughtUp')}</p></div><div className="notifications-panel-actions"><div className="notifications-state-tabs" role="group" aria-label="Notification location"><button type="button" aria-pressed={state==='active'} onClick={()=>setState('active')}>Inbox</button><button type="button" aria-pressed={state==='archived'} onClick={()=>setState('archived')}>Archived</button></div><button type="button" className="text-link notification-mark-all" disabled={busy||!data.unreadCount} onClick={()=>void mark({action:'read-all'})}><CheckCheck size={15}/> {translate('markAllRead')}</button></div></div>
+		<section className="account-panel card p-5 notifications-panel"><div className="account-panel-title notifications-panel-title"><div><h2><Bell size={17} className="gold"/> {translate('notificationHistory')}</h2><p className="account-panel-subtitle">{data.unreadCount?translate('unreadCount',{count:data.unreadCount}):translate('allCaughtUp')}</p></div><div className="notifications-panel-actions"><div className="notifications-state-tabs" role="group" aria-label="Notification location"><button type="button" aria-pressed={state==='active'} onClick={()=>setState('active')}>Inbox</button><button type="button" aria-pressed={state==='archived'} onClick={()=>setState('archived')}>Archived</button></div><button type="button" className="text-link notification-mark-all" disabled={busy||!data.unreadCount} onClick={()=>void mark({action:'read-all'})}><CheckCheck size={15}/> {translate('markAllRead')}</button><button type="button" className="button-secondary" aria-expanded={historyVisible} onClick={()=>setHistoryVisible(value=>!value)}>{historyVisible?'Hide history':'Show history'}</button><Link className="button-secondary" href="/deleted-items"><Trash2 size={14}/>Delete Station</Link></div></div>
+			{notice&&<p className="mt-3 text-sm text-profit" role="status">{notice}{undoNotification&&<> · <button type="button" className="text-link underline" disabled={busy} onClick={()=>void undoMove()}>Undo</button></>}</p>}
 			<div className="notifications-tools"><label className="notifications-search"><Search size={16}/><span className="sr-only">Search notifications</span><input type="search" value={search} onChange={event=>setSearch(event.target.value)} placeholder="Search title, message, or category"/></label><div className="notifications-categories" role="group" aria-label="Filter notifications by category">{notificationCategories.map(option=><button type="button" key={option.label} aria-pressed={category===option.label} onClick={()=>setCategory(option.label)}>{option.label}</button>)}</div></div>
-			{loading?<AureviaLoading variant="inline" label={translate('loadingNotifications')} className="account-empty"/>:visibleNotifications.length?<div className="notification-history-list">{visibleNotifications.map(item=>{const Icon=iconByType[item.type]||Info;return <article className={`notification-history-item ${item.isRead?'is-read':'is-unread'}`} key={item.id}><span className={`notification-icon notification-type-${item.type.toLowerCase()}`}><Icon size={17}/></span><button type="button" className="notification-history-copy" onClick={()=>void open(item)}><span className="notification-history-heading"><b>{item.title}</b>{!item.isRead&&<i>{translate('new')}</i>}</span><span>{item.message}</span><time dateTime={item.createdAt} title={new Date(item.createdAt).toLocaleString()}>{relativeTime(item.createdAt)} · {new Date(item.createdAt).toLocaleString()}</time></button><div className="flex gap-1">{!item.isRead&&<button type="button" className="icon-action notification-read-action" aria-label={translate('markAsRead',{title:item.title})} disabled={busy} onClick={()=>void mark({action:'read',id:item.id})}><Check size={15}/></button>}<button type="button" className="icon-action" aria-label={`${state==='archived'?'Restore':'Archive'} ${item.title}`} disabled={busy} onClick={()=>void mark({action:state==='archived'?'restore':'archive',id:item.id})}>{state==='archived'?<Undo2 size={15}/>:<Archive size={15}/>}</button>{item.canDelete?<button type="button" className="icon-action" aria-label={`Permanently delete ${item.title}`} disabled={busy} onClick={()=>void permanentlyDelete(item)}><Trash2 size={15}/></button>:item.isRead&&<span className="text-xs muted">Delivery history retained</span>}</div></article>})}</div>:<div className="notification-empty-state"><Bell size={25} aria-hidden="true"/><h3>{data.notifications.length? 'No matching notifications':state==='archived'?'No archived notifications':translate('noNotificationsYet')}</h3><p>{data.notifications.length?'Try a different search or category.':translate('updatesAppears')}</p>{(search||category!=='All activity')&&<button type="button" className="notifications-clear-filter" onClick={()=>{setSearch('');setCategory('All activity')}}>Clear filters</button>}</div>}
+			{!historyVisible?<div className="account-empty" role="status">Notification history is hidden in this view. Your records are unchanged.</div>:loading?<AureviaLoading variant="inline" label={translate('loadingNotifications')} className="account-empty"/>:visibleNotifications.length?<div className="notification-history-list">{visibleNotifications.map(item=>{const Icon=iconByType[item.type]||Info;return <article className={`notification-history-item ${item.isRead?'is-read':'is-unread'}`} key={item.id}><span className={`notification-icon notification-type-${item.type.toLowerCase()}`}><Icon size={17}/></span><button type="button" className="notification-history-copy" onClick={()=>void open(item)}><span className="notification-history-heading"><b>{item.title}</b>{!item.isRead&&<i>{translate('new')}</i>}</span><span>{item.message}</span><time dateTime={item.createdAt} title={new Date(item.createdAt).toLocaleString()}>{relativeTime(item.createdAt)} · {new Date(item.createdAt).toLocaleString()}</time></button><div className="flex gap-1">{!item.isRead&&<button type="button" className="icon-action notification-read-action" aria-label={translate('markAsRead',{title:item.title})} disabled={busy} onClick={()=>void mark({action:'read',id:item.id})}><Check size={15}/></button>}<button type="button" className="icon-action" aria-label={`${state==='archived'?'Restore':'Archive'} ${item.title}`} disabled={busy} onClick={()=>void mark({action:state==='archived'?'restore':'archive',id:item.id})}>{state==='archived'?<Undo2 size={15}/>:<Archive size={15}/>}</button>{item.canDelete?<button type="button" className="icon-action" aria-label={`Move ${item.title} to Delete Station`} disabled={busy} onClick={()=>void moveToDeleteStation(item)}><Trash2 size={15}/></button>:item.isRead&&<span className="text-xs muted">Delivery history retained</span>}</div></article>})}</div>:<div className="notification-empty-state"><Bell size={25} aria-hidden="true"/><h3>{data.notifications.length? 'No matching notifications':state==='archived'?'No archived notifications':translate('noNotificationsYet')}</h3><p>{data.notifications.length?'Try a different search or category.':translate('updatesAppears')}</p>{(search||category!=='All activity')&&<button type="button" className="notifications-clear-filter" onClick={()=>{setSearch('');setCategory('All activity')}}>Clear filters</button>}</div>}
 		</section>
 	</main></>;
 }

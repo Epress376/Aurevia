@@ -24,7 +24,7 @@ async function getMarketReviewData(){
 	const [instruments,records]=await Promise.all([
 		db.instrument.findMany({
 			where:{symbol:{in:['NVDA','BTC/USD','XAU/USD']}},
-			select:{id:true,symbol:true,name:true,price:true,enabled:true,updatedAt:true},
+			select:{id:true,symbol:true,name:true,enabled:true,updatedAt:true},
 			orderBy:{symbol:'asc'},
 		}),
 		db.auditLog.findMany({

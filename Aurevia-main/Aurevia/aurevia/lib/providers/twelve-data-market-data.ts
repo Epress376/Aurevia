@@ -51,7 +51,10 @@ export class TwelveDataMarketProvider{
 	}
 
 	async getQuote(asset:LiveMarketAsset):Promise<MarketQuote>{
-		const data=await this.request('quote',{symbol:symbolFor(asset)});
+		const data=await this.request('quote',{
+			symbol:symbolFor(asset),
+			...(asset.exchange?{exchange:asset.exchange}:{}),
+		});
 		const price=finiteNumber(data.close);
 		const previousClose=finiteNumber(data.previous_close);
 		if(price===null||price<=0)throw new Error('Twelve Data quote has no valid price.');
@@ -60,7 +63,7 @@ export class TwelveDataMarketProvider{
 		if(change===null||changePercent===null)throw new Error('Twelve Data quote is missing change data.');
 		const isMarketOpen=data.is_market_open;
 		return {
-			asset,price,change,changePercent,previousClose,open:finiteNumber(data.open),volume:finiteNumber(data.volume),
+			asset,price,bid:finiteNumber(data.bid),ask:finiteNumber(data.ask),change,changePercent,previousClose,open:finiteNumber(data.open),volume:finiteNumber(data.volume),
 			dayLow:finiteNumber(data.low),dayHigh:finiteNumber(data.high),fiftyTwoWeekLow:null,fiftyTwoWeekHigh:null,
 			marketStatus:isMarketOpen===true?'OPEN':isMarketOpen===false?'CLOSED':'UNKNOWN',
 			updatedAt:timestampFromQuote(data),isStale:false,sparkline:[],source:this.name,
@@ -73,6 +76,7 @@ export class TwelveDataMarketProvider{
 		const data=await this.request('time_series',{
 			symbol:symbolFor(asset),interval:urlInterval,start_date:from,end_date:to,
 			outputsize:'5000',order:'asc',timezone:'UTC',
+			...(asset.exchange?{exchange:asset.exchange}:{}),
 		});
 		const candles=candlesFromRows(data.values,{time:'datetime',open:'open',high:'high',low:'low',close:'close',volume:'volume'});
 		if(candles.some(candle=>candle.time*1000>Date.now()+5_000))throw new Error('Twelve Data history contains future provider timestamps.');

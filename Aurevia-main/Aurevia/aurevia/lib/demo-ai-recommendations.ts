@@ -4,6 +4,9 @@ import {balance} from '@/lib/ledger';
 import {getOpenAiConfig,openAiChat} from '@/lib/openai-client';
 import {getDemoAiConfig,sizeDemoRecommendation} from '@/lib/demo-ai-config';
 import {removeSimulatedLabels} from '@/lib/display-copy';
+import {getMarketAssetForTradingSymbol,isExternalMarketDataSource} from '@/lib/live-market';
+import {getAdditionalMarketProviderKeys,getMarketHistoryWithFallback,getMarketQuoteWithFallback} from '@/lib/market-data-service';
+import {getServerConfiguration} from '@/lib/config/env';
 
 type RecommendationCandidate={
 	instrumentId:string;
@@ -40,28 +43,40 @@ export async function getDemoAiRecommendations(userId:string){
 	const instrumentFilter=config.supportedSymbols?{symbol:{in:config.supportedSymbols}}:{};
 	const instruments=await db.instrument.findMany({
 		where:{enabled:true,quoteAsset:'USD',...instrumentFilter},
-		include:{candles:{orderBy:{ts:'desc'},take:2,select:{close:true,ts:true}}},
 		orderBy:{symbol:'asc'},
 		take:20,
 	});
-	const now=Date.now();
-	const fresh=instruments.filter(instrument=>instrument.price.gt(0)&&now-instrument.updatedAt.getTime()<=config.maxQuoteAgeMs&&instrument.updatedAt.getTime()-now<=5_000);
+	const providers=getAdditionalMarketProviderKeys(getServerConfiguration().marketData);
+	const snapshots=await Promise.all(instruments.map(async instrument=>{
+		const asset=getMarketAssetForTradingSymbol(instrument.symbol);
+		if(!asset)return null;
+		try{
+			const [quote,history]=await Promise.all([
+				getMarketQuoteWithFallback(asset,providers),
+				getMarketHistoryWithFallback(asset,'1m',providers),
+			]);
+			if(!isExternalMarketDataSource(quote.source)||quote.isStale||history.isStale)return null;
+			const [previous,latest]=history.candles.slice(-2);
+			if(!previous||!latest||previous.close<=0||Date.now()-Date.parse(quote.updatedAt)>config.maxQuoteAgeMs||Date.now()-latest.time*1000>5*60_000)return null;
+			return {instrument,quote,previous,latest};
+		}catch{return null;}
+	}));
+	const fresh=snapshots.filter((snapshot):snapshot is NonNullable<typeof snapshot>=>snapshot!==null);
 	if(!fresh.length)throw new Error('MARKET_DATA_UNAVAILABLE');
 	const openPositions=await db.position.findMany({where:{userId,accountMode:AccountMode.DEMO,status:'OPEN',side:OrderSide.BUY},select:{instrumentId:true,quantity:true}});
 	const held=new Map(openPositions.map(position=>[position.instrumentId,position.quantity]));
 	const candidates:RecommendationCandidate[]=[];
-	for(const instrument of fresh){
-		const [latest,previous]=instrument.candles;
-		if(!latest||!previous||!previous.close.gt(0)||now-latest.ts.getTime()>5*60_000)continue;
-		const price=Number(instrument.price);
-		const momentum=Number(latest.close.minus(previous.close).div(previous.close));
+	for(const snapshot of fresh){
+		const {instrument,quote,latest,previous}=snapshot;
+		const price=quote.price;
+		const momentum=(latest.close-previous.close)/previous.close;
 		if(!Number.isFinite(momentum)||Math.abs(momentum)<config.entryThreshold)continue;
 		const existing=held.get(instrument.id);
 		for(const strategy of config.strategies){
 			const buySignal=strategy==='momentum'?momentum>0:momentum<0;
 			const action=buySignal?'BUY':'SELL';
 			if(action==='SELL'&&!existing)continue;
-			candidates.push({instrumentId:instrument.id,symbol:instrument.symbol,name:instrument.name,price,observedAt:instrument.updatedAt.toISOString(),momentum,strategy,action,availableQuantity:existing?Number(existing):undefined});
+			candidates.push({instrumentId:instrument.id,symbol:instrument.symbol,name:instrument.name,price,observedAt:quote.updatedAt,momentum,strategy,action,availableQuantity:existing?Number(existing):undefined});
 		}
 	}
 	if(!candidates.length)return {status:'no_signal' as const,message:'No configured strategy signal meets the entry threshold on fresh market data.',evaluationIntervalSeconds:config.evaluationIntervalSeconds,recommendations:[]};
@@ -81,9 +96,13 @@ export async function getDemoAiRecommendations(userId:string){
 	const account=await db.ledgerAccount.findUnique({where:{code:`USER:${userId}:${AccountMode.DEMO}:USD`},select:{id:true}});
 	const availableCash=account?Number(await balance(db,account.id)):0;
 	const instrument=instruments.find(item=>item.id===candidate.instrumentId);
-	if(!instrument||Date.now()-instrument.updatedAt.getTime()>config.maxQuoteAgeMs)throw new Error('MARKET_DATA_UNAVAILABLE');
+	if(!instrument)throw new Error('MARKET_DATA_UNAVAILABLE');
+	const asset=getMarketAssetForTradingSymbol(instrument.symbol);
+	if(!asset)throw new Error('MARKET_DATA_UNAVAILABLE');
+	const latestQuote=await getMarketQuoteWithFallback(asset,providers);
+	if(!isExternalMarketDataSource(latestQuote.source)||latestQuote.isStale||Date.now()-Date.parse(latestQuote.updatedAt)>config.maxQuoteAgeMs)throw new Error('MARKET_DATA_UNAVAILABLE');
 	const quantity=sizeDemoRecommendation({
-		price:candidate.price,
+		price:latestQuote.price,
 		balance:availableCash,
 		takerFee:Math.max(Number(instrument.takerFee),config.feeRate),
 		riskPerTrade:config.riskPerTrade,
@@ -98,12 +117,12 @@ export async function getDemoAiRecommendations(userId:string){
 		evaluationIntervalSeconds:config.evaluationIntervalSeconds,
 		recommendations:[{
 			instrumentId:candidate.instrumentId,symbol:candidate.symbol,name:candidate.name,action:candidate.action,
-			quantity,entryPrice:candidate.price,observedAt:candidate.observedAt,
-			stopLossPrice:candidate.action==='BUY'?candidate.price*(1-config.stopLossPercent):null,
-			takeProfitPrice:candidate.action==='BUY'?candidate.price*(1+config.takeProfitPercent):null,
+			quantity,entryPrice:latestQuote.price,observedAt:latestQuote.updatedAt,
+			stopLossPrice:candidate.action==='BUY'?latestQuote.price*(1-config.stopLossPercent):null,
+			takeProfitPrice:candidate.action==='BUY'?latestQuote.price*(1+config.takeProfitPercent):null,
 			rationale:decision.rationale,
 			strategy:candidate.strategy,
-			marketDataLabel:'Aurevia DEMO market data',
+			marketDataLabel:`External market data (${latestQuote.source})`,
 			risk:{riskPerTradePercent:config.riskPerTrade*100,maxPositionUsd:config.maxPositionUsd,stopLossPercent:config.stopLossPercent,takeProfitPercent:config.takeProfitPercent,feeRate:Math.max(Number(instrument.takerFee),config.feeRate),spreadBps:config.spreadBps,slippageBps:config.slippageBps},
 		}],
 	};

@@ -27,29 +27,25 @@ async function getExposure(userId:string,mode:AccountMode){
 	});
 	const categories=new Map<string,{gross:Prisma.Decimal;long:Prisma.Decimal;short:Prisma.Decimal;count:number}>();
 	let unvalued=0;
-	let quoteSource=mode===AccountMode.DEMO?'Aurevia DEMO simulated marks':'no current market marks';
+	let quoteSource='no current external market marks';
 	const quoteSources=new Set<string>();
 	let configuration:ReturnType<typeof getServerConfiguration>|undefined;
-	if(mode===AccountMode.REAL&&positions.length)configuration=getServerConfiguration();
+	if(positions.length)configuration=getServerConfiguration();
 
 	for(const position of positions){
 		let price:Prisma.Decimal|null=null;
-		if(mode===AccountMode.DEMO){
-			if(position.instrument.price.gt(0)&&Date.now()-position.instrument.updatedAt.getTime()<=5*60_000)price=position.instrument.price;
-		}else{
-			const asset=getMarketAssetForTradingSymbol(position.instrument.symbol);
-			if(asset&&configuration){
-				try{
-					const quote=await getMarketQuoteWithFallback(asset,getAdditionalMarketProviderKeys(configuration.marketData));
-					const age=Date.now()-Date.parse(quote.updatedAt);
-					if((isExternalMarketDataSource(quote.source)||quote.source==='Aurevia Internal')&&!quote.isStale&&Number.isFinite(age)&&age>=0&&age<=5*60_000&&Number.isFinite(quote.price)&&quote.price>0){
-						price=new Prisma.Decimal(quote.price);
-						quoteSources.add(quote.source);
-					}
-				}catch{
-					unvalued++;
-					continue;
+		const asset=getMarketAssetForTradingSymbol(position.instrument.symbol);
+		if(asset&&configuration){
+			try{
+				const quote=await getMarketQuoteWithFallback(asset,getAdditionalMarketProviderKeys(configuration.marketData));
+				const age=Date.now()-Date.parse(quote.updatedAt);
+				if(isExternalMarketDataSource(quote.source)&&!quote.isStale&&Number.isFinite(age)&&age>=0&&age<=5*60_000&&Number.isFinite(quote.price)&&quote.price>0){
+					price=new Prisma.Decimal(quote.price);
+					quoteSources.add(quote.source);
 				}
+			}catch{
+				unvalued++;
+				continue;
 			}
 		}
 		if(!price){unvalued++;continue;}

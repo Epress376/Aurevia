@@ -1,6 +1,5 @@
 import {Prisma} from '@prisma/client';
 import {db} from '@/lib/db';
-import {nextPrice} from '@/lib/market';
 import {principalOnlySettlement} from '@/lib/investment-policy';
 
 export type InternalServiceStatus='AVAILABLE'|'UNAVAILABLE';
@@ -19,11 +18,7 @@ async function checkLedger(){
 	}
 }
 
-async function checkTradeSimulation(){
-	const instrument=await db.instrument.findFirst({where:{enabled:true},orderBy:{updatedAt:'desc'},select:{price:true,updatedAt:true}});
-	if(!instrument||Number(instrument.price)<=0||Date.now()-instrument.updatedAt.getTime()>60_000)throw new Error('SIMULATED_MARKET_UNAVAILABLE');
-	const next=nextPrice(Number(instrument.price));
-	if(!Number.isFinite(next)||next<=0)throw new Error('SIMULATION_PRICE_INVALID');
+async function checkTradeExecution(){
 	await db.order.count();
 	await db.execution.count();
 }
@@ -43,7 +38,7 @@ export async function getInternalSimulationHealth(adminAuthorized:boolean){
 	const [database,accountLedger,tradeExecution,funding,investmentSettlement]=await Promise.all([
 		check(async()=>{await db.$queryRaw`SELECT 1`}),
 		check(checkLedger),
-		check(checkTradeSimulation),
+		check(checkTradeExecution),
 		check(checkFunding),
 		check(checkInvestments),
 	]);

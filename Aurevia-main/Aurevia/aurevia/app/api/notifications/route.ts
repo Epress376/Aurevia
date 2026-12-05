@@ -22,6 +22,11 @@ export async function GET(req:Request){
 		const params=new URL(req.url).searchParams;
 		const limit=Math.min(Math.max(Number(params.get('limit')||30),1),100);
 		const archived=params.get('state')==='archived';
+		const hiddenPreferences=await db.activityVisibilityPreference.findMany({
+			where:{userId:user.id,accountMode:account.accountMode,sourceType:'notification',hiddenAt:{not:null}},
+			select:{sourceId:true},
+		});
+		const hiddenIds=hiddenPreferences.map(preference=>preference.sourceId);
 		const now=new Date();
 		const activeNotices=await db.managedNotice.findMany({
 			where:{
@@ -44,7 +49,10 @@ export async function GET(req:Request){
 				...(activeNoticeRefs.length?[{relatedEntity:'MANAGED_NOTICE',relatedId:{in:activeNoticeRefs}}]:[]),
 			],
 		};
-		const modeWhere={userId:user.id,OR:[{accountMode:account.accountMode},{accountMode:null}],AND:[visibleManagedNoticeFilter]};
+		const modeWhere={userId:user.id,OR:[{accountMode:account.accountMode},{accountMode:null}],AND:[
+			visibleManagedNoticeFilter,
+			...(hiddenIds.length?[{id:{notIn:hiddenIds}}]:[]),
+		]};
 		const [notifications,unreadCount,latestUnread]=await Promise.all([
 			db.notification.findMany({where:{...modeWhere,archivedAt:archived?{not:null}:null},include:{pushOutbox:{select:{id:true}}},orderBy:{createdAt:'desc'},take:limit}),
 			db.notification.count({where:{...modeWhere,isRead:false}}),
@@ -96,18 +104,23 @@ export async function DELETE(req:Request){
 		const {ids}=deleteSchema.parse(await req.json());
 		const unique=[...new Set(ids)];
 		const modeWhere={userId:user.id,OR:[{accountMode:account.accountMode},{accountMode:null}]};
-		const deleted=await db.$transaction(async tx=>{
+		const hidden=await db.$transaction(async tx=>{
 			const eligible=await tx.notification.findMany({where:{id:{in:unique},...modeWhere,isRead:true,pushOutbox:null},select:{id:true}});
 			if(eligible.length!==unique.length)throw new Error('NOTIFICATION_NOT_ELIGIBLE');
-			const result=await tx.notification.deleteMany({where:{id:{in:eligible.map(item=>item.id)},...modeWhere,isRead:true,pushOutbox:null}});
-			if(result.count!==eligible.length)throw new Error('NOTIFICATION_NOT_ELIGIBLE');
-			await tx.activityVisibilityPreference.deleteMany({where:{userId:user.id,sourceType:'notification',sourceId:{in:eligible.map(item=>item.id)}}});
-			return result.count;
+			const hiddenAt=new Date();
+			await Promise.all(eligible.map(item=>tx.activityVisibilityPreference.upsert({
+				where:{userId_accountMode_sourceType_sourceId:{
+					userId:user.id,accountMode:account.accountMode,sourceType:'notification',sourceId:item.id,
+				}},
+				create:{userId:user.id,accountMode:account.accountMode,sourceType:'notification',sourceId:item.id,hiddenAt},
+				update:{hiddenAt},
+			})));
+			return eligible.length;
 		},{isolationLevel:'Serializable',maxWait:5_000,timeout:10_000});
-		return NextResponse.json({ok:true,deleted});
+		return NextResponse.json({ok:true,hidden});
 	}catch(error){
 		if(error instanceof ZodError)return NextResponse.json({error:'Choose between 1 and 100 read notifications.'},{status:400});
-		if(error instanceof Error&&error.message==='NOTIFICATION_NOT_ELIGIBLE')return NextResponse.json({error:'Only read notifications without a pending delivery record can be permanently deleted.'},{status:409});
+		if(error instanceof Error&&error.message==='NOTIFICATION_NOT_ELIGIBLE')return NextResponse.json({error:'Only read notifications without a pending delivery record can be removed from history.'},{status:409});
 		if(error instanceof Error&&error.message==='UNAUTHORIZED')return NextResponse.json({error:'Unauthorized'},{status:401});
 		return NextResponse.json({error:'Unable to delete notifications.'},{status:500});
 	}

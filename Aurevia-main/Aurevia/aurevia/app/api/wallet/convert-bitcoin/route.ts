@@ -26,7 +26,7 @@ async function getRealBitcoinInstrument(){
 	return instrument;
 }
 
-function preview(direction:'BUY'|'SELL',amount:Prisma.Decimal,price:Prisma.Decimal,feeRate:Prisma.Decimal){
+function preview(direction:'BUY'|'SELL',amount:Prisma.Decimal,price:Prisma.Decimal,feeRate:Prisma.Decimal,priceSource:string){
 	const conversion=calculateSimulatedBitcoinConversion(direction,amount,price,feeRate);
 	const quantity=direction==='BUY'?conversion.bitcoinAmount:amount;
 	const notional=roundWalletAmount('USD',price.mul(quantity));
@@ -44,7 +44,7 @@ function preview(direction:'BUY'|'SELL',amount:Prisma.Decimal,price:Prisma.Decim
 		finalAmount:direction==='BUY'?quantity:notional.minus(fee),
 		finalCurrency:direction==='BUY'?'BTC':'USD',
 		observedAt:null as string|null,
-		priceSource:'Aurevia Internal',
+		priceSource,
 		simulated:true,
 	};
 }
@@ -64,9 +64,9 @@ export async function GET(request:Request){
 		if(!amount.isFinite()||amount.lte(0)||amount.gt(1_000_000_000))return NextResponse.json({error:'Enter a valid conversion amount.'},{status:400});
 		if(parsed.direction==='BUY'&&amount.decimalPlaces()>2)return NextResponse.json({error:'USD buy amounts must be entered to the nearest cent.'},{status:400});
 		const instrument=await getRealBitcoinInstrument();
-		const quote=await resolveExecutionQuote(instrument.symbol);
+		const quote=await resolveExecutionQuote(instrument.symbol,parsed.direction);
 		try{assertFreshQuote(quote.updatedAt)}catch{throw new Error('STALE_MARKET_QUOTE')}
-		const result=preview(parsed.direction,amount,new Prisma.Decimal(quote.price),instrument.takerFee);
+		const result=preview(parsed.direction,amount,new Prisma.Decimal(quote.price),instrument.takerFee,quote.source);
 		return NextResponse.json({...jsonSafe(result),observedAt:quote.updatedAt},{headers:{'Cache-Control':'private, no-store'}});
 	}catch(error){
 		if(error instanceof ZodError)return NextResponse.json({error:'Enter a valid conversion direction and amount.'},{status:400});
@@ -96,7 +96,7 @@ export async function POST(request:Request){
 		try{assertFreshQuote(input.observedAt)}catch{throw new Error('STALE_MARKET_QUOTE')}
 
 		const instrument=await getRealBitcoinInstrument();
-		const quote=await resolveExecutionQuote(instrument.symbol);
+		const quote=await resolveExecutionQuote(instrument.symbol,input.direction);
 		try{assertFreshQuote(quote.updatedAt)}catch{throw new Error('STALE_MARKET_QUOTE')}
 		const quoteAge=Math.abs(Date.parse(quote.updatedAt)-Date.parse(input.observedAt));
 		if(!Number.isFinite(quoteAge)||quoteAge>quoteFreshnessMs||!new Prisma.Decimal(quote.price).equals(previewPrice))throw new Error('CONVERSION_QUOTE_CHANGED');
@@ -109,7 +109,7 @@ export async function POST(request:Request){
 		if(!order)throw new Error('ORDER_SUBMISSION_RETURNED_NO_ORDER');
 		return NextResponse.json(jsonSafe({
 			order:{id:order.id,status:order.status,side:order.side,type:order.type,quantity:order.quantity,filledQuantity:order.filledQuantity,averageFillPrice:order.averageFillPrice,fee:order.fee,settlementCurrency:order.settlementCurrency},
-			...preview(input.direction,amount,new Prisma.Decimal(quote.price),instrument.takerFee),
+			...preview(input.direction,amount,new Prisma.Decimal(quote.price),instrument.takerFee,quote.source),
 			observedAt:quote.updatedAt,
 			executionProvider:'AUREVIA_INTERNAL_SIMULATION',
 			simulated:true,

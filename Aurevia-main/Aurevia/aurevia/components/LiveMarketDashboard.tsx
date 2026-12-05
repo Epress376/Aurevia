@@ -76,7 +76,7 @@ function LiveMarketDashboardContent(){
   const requestedAsset=getMarketAssetForTradingSymbol(requestedSymbol);
   const initialSymbol=requestedAsset&&requestedSymbol!==appliedRequestedSymbol?requestedAsset.id:selectedSymbol;
   const selectedAsset=getMarketAsset(initialSymbol)||getMarketAsset('BTC')!;
-  const historyCacheKey=marketHistoryCacheKey(selectedAsset.id,timeframe);
+  const historyCacheKey=marketHistoryCacheKey('External market data',selectedAsset.exchange,selectedAsset.id,timeframe);
   const quoteIds=Array.from(new Set([selectedAsset.id,...activeList.symbols,...DEFAULT_WATCHLIST,...COMPARISON_SYMBOLS]));
   const batchQuery=useQuery({
     queryKey:['live-market-quotes',quoteIds.join(',')],
@@ -90,8 +90,8 @@ function LiveMarketDashboardContent(){
     try{window.localStorage.setItem('aurevia-live-market-cache',JSON.stringify(batchQuery.data))}catch{}
   },[batchQuery.data]);
   const historyQuery=useQuery({
-    queryKey:['live-market-history',selectedAsset.id,timeframe],
-    queryFn:()=>fetchHistory(selectedAsset.id,timeframe),
+    queryKey:['live-market-history','External market data',selectedAsset.exchange||'DEFAULT',selectedAsset.id,timeframe],
+    queryFn:()=>fetchHistory(selectedAsset.id,timeframe,selectedAsset.exchange),
     placeholderData:savedHistory?.key===historyCacheKey?savedHistory.data:undefined,
     staleTime:30_000,
     refetchInterval:60_000,
@@ -104,7 +104,7 @@ function LiveMarketDashboardContent(){
       if(cached)setSavedHistory({key:historyCacheKey,data:cached});
     }catch{}
   },[historyCacheKey]);
-  const annualQuery=useQuery({queryKey:['live-market-history',selectedAsset.id,'1y'],queryFn:()=>fetchHistory(selectedAsset.id,'1y'),refetchInterval:60_000,staleTime:45_000,enabled:timeframe!=='1y'&&historyQuery.isSuccess&&!historyQuery.data?.isCached});
+  const annualQuery=useQuery({queryKey:['live-market-history','External market data',selectedAsset.exchange||'DEFAULT',selectedAsset.id,'1y'],queryFn:()=>fetchHistory(selectedAsset.id,'1y',selectedAsset.exchange),refetchInterval:60_000,staleTime:45_000,enabled:timeframe!=='1y'&&historyQuery.isSuccess&&!historyQuery.data?.isCached});
   const batchQuotes=useMemo(()=>{
     const map=new Map((batchQuery.data?.quotes||[]).map(item=>[item.asset.id,item]));
     for(const [symbol,streamQuote] of Object.entries(streamUpdates)){
@@ -435,7 +435,7 @@ function LiveMarketDashboardContent(){
               <p>{marketDataExplanation.explanation.caveat}</p>
             </div>}
           </section>}
-          <LivePriceChart candles={historyQuery.data?.candles||[]} quote={activeQuote||undefined} timeframe={timeframe} onTimeframeChange={setTimeframe} interval={historyQuery.data?.interval} source={historyQuery.data?.source} loading={historyQuery.isLoading} error="" allowSimulatedHistory={historyQuery.data?.source==='Aurevia Internal'}/>
+          <LivePriceChart assetId={selectedAsset.id} candles={historyQuery.data?.candles||[]} quote={activeQuote||undefined} timeframe={timeframe} onTimeframeChange={setTimeframe} interval={historyQuery.data?.interval} source={historyQuery.data?.source} historyStale={historyQuery.data?.isStale} loading={historyQuery.isLoading} error=""/>
           {historyQuery.isError&&<div className="live-data-alert" role={historyQuery.data?'status':'alert'}>
             {historyQuery.error instanceof Error?historyQuery.error.message:'Historical market data is temporarily unavailable.'}
             {historyQuery.data?.isCached&&` Showing saved chart history${historyQuery.data.cachedAt?` from ${new Date(historyQuery.data.cachedAt).toLocaleString()}`:''}; live history could not be refreshed.`}
@@ -497,7 +497,7 @@ async function fetchQuotes(symbols:string[]):Promise<QuotesResponse>{
   }
 }
 
-async function fetchHistory(symbol:string,timeframe:TimeframeId):Promise<MarketHistoryResponse>{
+async function fetchHistory(symbol:string,timeframe:TimeframeId,exchange?:string):Promise<MarketHistoryResponse>{
   let response:Response;
   try{
     response=await fetch(`/api/live-markets/${encodeURIComponent(symbol)}?timeframe=${timeframe}`,{
@@ -514,7 +514,7 @@ async function fetchHistory(symbol:string,timeframe:TimeframeId):Promise<MarketH
   if(!response.ok||message)throw new Error(message||'Historical market data is unavailable.');
   if(!body||typeof body!=='object'||!('candles'in body)||!Array.isArray(body.candles))throw new Error('Historical market response is invalid.');
   const history=body as MarketHistoryResponse;
-  try{writeMarketHistoryCache(window.localStorage,marketHistoryCacheKey(symbol,timeframe),history)}catch{}
+  try{writeMarketHistoryCache(window.localStorage,marketHistoryCacheKey('External market data',exchange,symbol,timeframe),history)}catch{}
   return history;
 }
 

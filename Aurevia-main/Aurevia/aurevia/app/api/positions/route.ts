@@ -17,16 +17,17 @@ export async function GET(request:Request){
   const requestedMode=new URL(request.url).searchParams.get('accountMode');
   if(requestedMode&&requestedMode!==currentUser.accountMode)return NextResponse.json({error:'Position account mode does not match your active account.'},{status:409});
   const positions=await db.position.findMany({where:{userId:user.id,accountMode:currentUser.accountMode,status:'OPEN'},include:{instrument:true},orderBy:{openedAt:'desc'}});
-  const realQuotes= currentUser.accountMode==='REAL'?await Promise.all(positions.map(async position=>{
-   try{return {id:position.id,quote:await resolveExecutionQuote(position.instrument.symbol)}}catch{return {id:position.id,quote:null}}
-  })):[];
-  const quoteByPosition=new Map(realQuotes.map(item=>[item.id,item.quote]));
+  const marketQuotes=await Promise.all(positions.map(async position=>{
+   const closingSide=position.side==='BUY'?'SELL':'BUY';
+   try{return {id:position.id,quote:await resolveExecutionQuote(position.instrument.symbol,closingSide)}}catch{return {id:position.id,quote:null}}
+  }));
+  const quoteByPosition=new Map(marketQuotes.map(item=>[item.id,item.quote]));
   return NextResponse.json(jsonSafe(positions.map(position=>{
    const requiresSellOrder=position.providerName===LEGACY_EXTERNAL_PROVIDER;
    if(requiresSellOrder)return {...position,providerName:undefined,requiresSellOrder,currentPrice:null,marketValue:null,unrealizedPnl:null};
    const realQuote=quoteByPosition.get(position.id);
-   if(currentUser.accountMode==='REAL'&&!realQuote)return {...position,providerName:undefined,requiresSellOrder:false,currentPrice:null,marketValue:null,unrealizedPnl:null};
-   const currentPrice=new Prisma.Decimal(realQuote?.price??(position.instrument.price instanceof Prisma.Decimal?position.instrument.price.toNumber():Number(position.instrument.price)));
+   if(!realQuote)return {...position,providerName:undefined,requiresSellOrder:false,currentPrice:null,marketValue:null,unrealizedPnl:null};
+   const currentPrice=new Prisma.Decimal(realQuote.price);
    const marketValue=currentPrice.mul(position.quantity);
    const direction=position.side==='BUY'?1:-1;
    const unrealizedPnl=position.entryPrice.mul(-direction).plus(currentPrice.mul(direction)).mul(position.quantity);
@@ -44,13 +45,11 @@ export async function POST(request:Request){
   const currentUser=await db.user.findUnique({where:{id:user.id},select:{accountMode:true,status:true}});
   if(!currentUser||currentUser.status!=='ACTIVE')return NextResponse.json({error:'This account is unavailable.'},{status:403});
   if(accountMode&&accountMode!==currentUser.accountMode)return NextResponse.json({error:'Position account mode does not match your active account.'},{status:409});
-  let validatedQuote:ValidatedExecutionQuote|undefined;
-  if(currentUser.accountMode==='REAL'){
-   const position=await db.position.findUnique({where:{id:positionId},include:{instrument:true}});
-   if(!position||position.userId!==user.id||position.status!=='OPEN')throw new Error('POSITION_NOT_FOUND');
-   if(position.providerName===LEGACY_EXTERNAL_PROVIDER)throw new Error('PROVIDER_POSITION_REQUIRES_PROVIDER_ORDER');
-   validatedQuote=await resolveExecutionQuote(position.instrument.symbol);
-  }
+  const position=await db.position.findUnique({where:{id:positionId},include:{instrument:true}});
+  if(!position||position.userId!==user.id||position.status!=='OPEN'||position.accountMode!==currentUser.accountMode)throw new Error('POSITION_NOT_FOUND');
+  if(position.providerName===LEGACY_EXTERNAL_PROVIDER)throw new Error('PROVIDER_POSITION_REQUIRES_PROVIDER_ORDER');
+  const closingSide=position.side==='BUY'?'SELL':'BUY';
+  const validatedQuote:ValidatedExecutionQuote=await resolveExecutionQuote(position.instrument.symbol,closingSide);
   const closed=await db.$transaction(tx=>closeSimulatedPositionTx(tx,user.id,positionId,user.id,currentUser.accountMode,validatedQuote),{isolationLevel:Prisma.TransactionIsolationLevel.Serializable,maxWait:5_000,timeout:15_000});
   return NextResponse.json(jsonSafe(closed));
  }catch(error){

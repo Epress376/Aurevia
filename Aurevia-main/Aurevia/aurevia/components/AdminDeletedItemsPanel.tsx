@@ -1,6 +1,7 @@
 'use client';
 
 import {useCallback,useEffect,useMemo,useState} from 'react';
+import Link from 'next/link';
 import {RefreshCw,RotateCcw,Search,Trash2,Undo2} from 'lucide-react';
 
 type ItemType='WAITLIST_ENTRY'|'CLIENT_STORY'|'BROADCAST';
@@ -68,7 +69,7 @@ export default function AdminDeletedItemsPanel(){
 	}
 
 	return <div className="account-page">
-		<header className="account-heading"><div><span className="account-kicker">WORKSPACE · RECORD RETENTION</span><h1>Deleted Items</h1><p>Restore content removed by an administrator or permanently delete it when retention rules allow.</p></div><button className="icon-action" type="button" aria-label="Refresh Deleted Items" onClick={()=>void load()} disabled={loading}><RefreshCw size={15}/></button></header>
+		<header className="account-heading"><div><span className="account-kicker">WORKSPACE · RECORD RETENTION</span><h1>Deleted Items</h1><p>Restore content removed by an administrator or permanently delete it when retention rules allow.</p></div><div className="flex flex-wrap gap-2"><Link className="button-secondary" href="/admin/activity?state=hidden"><Trash2 size={14}/>Review user-hidden activity</Link><button className="icon-action" type="button" aria-label="Refresh Deleted Items" onClick={()=>void load()} disabled={loading}><RefreshCw size={15}/></button></div></header>
 		<section className="account-panel p-4 sm:p-5">
 			<div className="flex flex-wrap items-end justify-between gap-3">
 				<div><h2 className="font-semibold">Recycle Bin</h2><p className="mt-1 text-sm muted">{items.length} {items.length===1?'item':'items'} shown · Changes are recorded in the administrator audit log.</p></div>

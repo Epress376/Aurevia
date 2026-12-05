@@ -85,6 +85,23 @@ describe('DEMO activity separation',()=>{
 		expect(mocks.notifications).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({archivedAt:null})}));
 	});
 
+	it('returns owned hidden activity with its deletion timestamp and filters by removal date',async()=>{
+		mocks.orders.mockResolvedValue([{
+			id:'demo-order',side:'BUY',type:'MARKET',status:'CANCELLED',createdAt:new Date('2026-01-02T00:00:00Z'),
+			instrument:{symbol:'AURE'},executions:[],averageFillPrice:null,price:null,
+			quantity:new Prisma.Decimal(1),filledQuantity:new Prisma.Decimal(0),fee:new Prisma.Decimal(0),
+		}]);
+		mocks.visibilityPreferences.mockResolvedValue([{
+			sourceType:'order',sourceId:'demo-order',archivedAt:null,hiddenAt:new Date('2026-02-10T12:00:00Z'),
+		}]);
+
+		const result=await getUserActivity('user-1',AccountMode.DEMO,'all',20,{
+			state:'hidden',hiddenDateFrom:new Date('2026-02-01T00:00:00Z'),hiddenDateTo:new Date('2026-02-28T23:59:59Z'),
+		});
+
+		expect(result.items).toMatchObject([{id:'demo-order',hidden:true,hiddenAt:'2026-02-10T12:00:00.000Z'}]);
+	});
+
 	it('keeps security and verification notices protected from permanent deletion',async()=>{
 		mocks.orders.mockResolvedValue([]);
 		mocks.notifications.mockResolvedValue([{

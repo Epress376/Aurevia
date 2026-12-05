@@ -41,9 +41,8 @@ export default function HomeMarketTicker(){
   const dataLabel=status==='loading'?'Loading'
     :status==='error'?'Connection issue'
       :items.length===0?'Unavailable'
-        :marketDataStatus==='INTERNAL'?stale?'Stale DEMO data':'DEMO feed'
-          :stale?'Stale data'
-            :marketStatus==='partial'?'Partial data':'Live data';
+        :stale?'Stale external data'
+            :marketStatus==='partial'?'Partial data':'External market data';
 
   const tickerSets=Array.from({length:2},(_,setIndex)=>(
     <div className="ticker-set" key={setIndex} ref={setIndex===0?tickerSet:undefined} aria-hidden={setIndex===1||undefined}>

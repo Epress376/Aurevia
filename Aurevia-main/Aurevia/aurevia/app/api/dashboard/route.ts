@@ -48,9 +48,8 @@ export async function GET(){
     const supportedMarketInstruments=filterSupportedMarketAssets(marketInstruments);
     const cash=account?await optionalDashboardData('ledger balance',()=>balance(db,account.id),null,partialData):null;
     const positionMarks=new Map<string,Prisma.Decimal>();
-    const positionMarkSources=new Map<string,string>();
     let positionMarksCurrent=true;
-    if(mode===AccountMode.REAL&&valuationPositions.length){
+    if(valuationPositions.length){
       const configuration=getServerConfiguration();
       const marketProviders=getAdditionalMarketProviderKeys(configuration.marketData);
       const instruments=[...new Map(valuationPositions.map(position=>[position.instrumentId,position.instrument])).values()];
@@ -59,20 +58,17 @@ export async function GET(){
         if(!asset)return null;
         try{
           const quote=await getMarketQuoteWithFallback(asset,marketProviders);
-          if((!isExternalMarketDataSource(quote.source)&&quote.source!=='Aurevia Internal')||quote.isStale)return null;
-          return {instrumentId:instrument.id,price:new Prisma.Decimal(quote.price),source:quote.source};
+          if(!isExternalMarketDataSource(quote.source)||quote.isStale)return null;
+          return {instrumentId:instrument.id,price:new Prisma.Decimal(quote.price)};
         }catch{return null;}
       }));
-      for(const mark of marks)if(mark){positionMarks.set(mark.instrumentId,mark.price);positionMarkSources.set(mark.instrumentId,mark.source);}
+      for(const mark of marks)if(mark)positionMarks.set(mark.instrumentId,mark.price);
       positionMarksCurrent=positionMarks.size===instruments.length;
     }
-    const positionValue=mode===AccountMode.DEMO
-      ?validPositions.reduce((sum,p)=>sum.plus(p.quantity.mul(p.instrument.price)),new Prisma.Decimal(0))
-      :positionMarksCurrent?valuationPositions.reduce((sum,p)=>sum.plus(p.quantity.mul(positionMarks.get(p.instrumentId)??0)),new Prisma.Decimal(0)):null;
+    const positionValue=positionMarksCurrent
+      ?valuationPositions.reduce((sum,p)=>sum.plus(p.quantity.mul(positionMarks.get(p.instrumentId)??0)),new Prisma.Decimal(0)):null;
     const invested=validInvestments.filter(i=>[InvestmentStatus.PENDING_APPROVAL,InvestmentStatus.APPROVED,InvestmentStatus.ACTIVE,InvestmentStatus.PAUSED,InvestmentStatus.COMPLETED].some(status=>status===i.status)).reduce((sum,i)=>sum.plus(i.amount),new Prisma.Decimal(0));
-    const unrealized=mode===AccountMode.DEMO
-      ?validPositions.reduce((sum,p)=>sum.plus((p.side==='BUY'?p.instrument.price.minus(p.entryPrice):p.entryPrice.minus(p.instrument.price)).mul(p.quantity)),new Prisma.Decimal(0))
-      :positionMarksCurrent?valuationPositions.reduce((sum,p)=>{
+    const unrealized=positionMarksCurrent?valuationPositions.reduce((sum,p)=>{
         const price=positionMarks.get(p.instrumentId)??new Prisma.Decimal(0);
         return sum.plus((p.side==='BUY'?price.minus(p.entryPrice):p.entryPrice.minus(price)).mul(p.quantity));
       },new Prisma.Decimal(0)):null;
@@ -92,7 +88,7 @@ export async function GET(){
       return customerOrder;
     });
     const customerPositions=validPositions.map(position=>({...position,providerName:undefined}));
-    return NextResponse.json(jsonSafe({accountMode:mode,cash,financialDataAvailable:cash!==null,positionValue,invested,unrealized,portfolioValue:cash&&positionValue!==null?cash.plus(positionValue).plus(invested):null,usesInternalPriceMarks:[...positionMarkSources.values()].includes('Aurevia Internal'),openOrders:validOrders.filter(o=>o.status==='OPEN').length,activePositions:validPositions.length,unreconciledPaperPositionCount,partialData:partialData.partial,activity:recentActivity,orders:customerOrders,positions:customerPositions,investments:validInvestments,notifications:displayNotifications,profile:safeProfile,marketInstruments:supportedMarketInstruments.map(i=>({id:i.id,symbol:i.symbol,name:i.name,price:Number(i.price),changePercent:0,updatedAt:i.updatedAt.toISOString()}))}),{headers:{'Cache-Control':'private, no-store'}});
+    return NextResponse.json(jsonSafe({accountMode:mode,cash,financialDataAvailable:cash!==null,positionValue,invested,unrealized,portfolioValue:cash&&positionValue!==null?cash.plus(positionValue).plus(invested):null,usesInternalPriceMarks:false,openOrders:validOrders.filter(o=>o.status==='OPEN').length,activePositions:validPositions.length,unreconciledPaperPositionCount,partialData:partialData.partial,activity:recentActivity,orders:customerOrders,positions:customerPositions,investments:validInvestments,notifications:displayNotifications,profile:safeProfile,marketInstruments:supportedMarketInstruments.map(i=>({id:i.id,symbol:i.symbol,name:i.name}))}),{headers:{'Cache-Control':'private, no-store'}});
   }catch(error){
     const unauthorized=error instanceof Error&&error.message==='UNAUTHORIZED';
     if(!unauthorized)console.error('[dashboard] Request failed',{errorType:error instanceof Error?error.name:'UnknownError'});

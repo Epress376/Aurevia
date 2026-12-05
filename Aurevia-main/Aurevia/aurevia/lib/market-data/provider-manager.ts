@@ -5,10 +5,11 @@ import type {LiveMarketAsset,MarketCandle,MarketQuote,TimeframeId} from '@/lib/l
 import {TIMEFRAMES} from '@/lib/live-market';
 import {TwelveDataMarketProvider} from '@/lib/providers/twelve-data-market-data';
 import type {TwelveDataIndicator} from '@/lib/providers/twelve-data-market-data';
-import {AlphaVantageMarketProvider,FinancialModelingPrepMarketProvider,FinnhubMarketProvider} from '@/lib/providers/fallback-market-data';
+import {AlphaVantageMarketProvider,BinanceMarketProvider,FinancialModelingPrepMarketProvider,FinnhubMarketProvider,supportsBinanceHistoryAsset} from '@/lib/providers/fallback-market-data';
 import type {MarketProviderHttpError} from '@/lib/providers/market-data-http';
-import {aggregateChartCandles,normalizeChartCandles} from '@/lib/chart-candles';
+import {aggregateChartCandles,chartIntervalSeconds,normalizeChartCandles} from '@/lib/chart-candles';
 import {getLatestTwelveDataPrice} from '@/lib/market-data/twelve-data-stream';
+import {getFreeMarketHistory} from '@/lib/free-market-quotes';
 
 export type MarketProviderKeys={
 	binanceApiKey?:string;
@@ -26,7 +27,7 @@ export type MarketProviderKeys={
 	fmpApiKey?:string;
 };
 
-type ProviderId='twelveData'|'finnhub'|'alphaVantage'|'fmp';
+type ProviderId='twelveData'|'finnhub'|'alphaVantage'|'fmp'|'binance'|'yahoo';
 type ProviderState={
 	fingerprint:string;
 	status:'CONNECTED'|'ERROR';
@@ -39,6 +40,16 @@ type ProviderState={
 	rateLimitErrors:number;
 	providerErrors:number;
 };
+type CachedHistory={candles:MarketCandle[];source:string;exchange:string|null;freshUntil:number};
+type ProviderAnomaly={
+	kind:'QUOTE_DISCREPANCY'|'HISTORY_DISCREPANCY';
+	symbol:string;
+	timeframe?:TimeframeId;
+	preferredSource:string;
+	selectedSource:string;
+	differencePercent:number;
+	occurredAt:string;
+};
 type Adapter={
 	id:ProviderId;
 	name:string;
@@ -46,6 +57,8 @@ type Adapter={
 	baseUrl?:string;
 	categories:readonly LiveMarketAsset['type'][];
 	quoteCategories?:readonly LiveMarketAsset['type'][];
+	supportsExchange?:boolean;
+	dataExchange?:string;
 	historyIntervals?:readonly string[];
 	getQuote?:(asset:LiveMarketAsset)=>Promise<MarketQuote>;
 	getHistory?:(asset:LiveMarketAsset,from:string,to:string,interval:string)=>Promise<MarketCandle[]>;
@@ -54,14 +67,16 @@ type Adapter={
 	getMarketState?:()=>Promise<unknown[]>;
 };
 
-const providerHealth=new LRUCache<ProviderId,ProviderState>({max:4,ttl:10*60_000});
+const providerHealth=new LRUCache<ProviderId,ProviderState>({max:6,ttl:10*60_000});
 const symbolFailures=new LRUCache<string,true>({max:2_000,ttl:10*60_000});
 const quoteCache=new LRUCache<string,MarketQuote>({max:400,ttl:30_000});
 const pendingQuoteRequests=new Map<string,Promise<MarketQuote>>();
-// Historical candles are comparatively stable; retain them longer so chart refreshes
-// and repeated page visits do not queue redundant Twelve Data requests. Live quote
-// updates continue independently through the short-lived quote cache.
-const historyCache=new LRUCache<string,Promise<MarketCandle[]>>({max:200,ttl:5*60_000});
+const quoteObservations=new LRUCache<string,{price:number;source:string;updatedAt:string}>({max:400,ttl:5*60_000});
+const providerAnomalies:ProviderAnomaly[]=[];
+// Retain completed history between refreshes, while using shorter cache windows for
+// short chart intervals. Concurrent requests are coalesced separately below.
+const historyCache=new LRUCache<string,CachedHistory>({max:200,ttl:24*60*60_000});
+const pendingHistoryRequests=new Map<string,Promise<CachedHistory>>();
 const searchCache=new LRUCache<string,Promise<unknown[]>>({max:100,ttl:60*60_000});
 const indicatorCache=new LRUCache<string,Promise<unknown>>({max:200,ttl:5*60_000});
 const marketStateCache=new LRUCache<string,Promise<unknown[]>>({max:1,ttl:60_000});
@@ -86,14 +101,17 @@ const limiters={
 	finnhub:new Bottleneck({maxConcurrent:1,minTime:1_000,highWater:8,strategy:Bottleneck.strategy.OVERFLOW}),
 	alphaVantage:new Bottleneck({maxConcurrent:1,minTime:12_000,highWater:4,strategy:Bottleneck.strategy.OVERFLOW}),
 	fmp:new Bottleneck({maxConcurrent:1,minTime:1_000,highWater:8,strategy:Bottleneck.strategy.OVERFLOW}),
+	binance:new Bottleneck({maxConcurrent:2,minTime:100,highWater:8,strategy:Bottleneck.strategy.OVERFLOW}),
+	yahoo:new Bottleneck({maxConcurrent:2,minTime:250,highWater:8,strategy:Bottleneck.strategy.OVERFLOW}),
 };
 
 function fingerprint(key:string){return createHash('sha256').update(key).digest('hex')}
+// Adapter order is the failover priority; each successful response remains a single-provider dataset.
 function adapters(keys:MarketProviderKeys):Adapter[]{
 	return [
 		...(keys.twelveDataApiKey?[{
 			id:'twelveData' as const,name:'Twelve Data',key:keys.twelveDataApiKey,baseUrl:keys.twelveDataBaseUrl,
-			categories:['STOCK','FOREX','CRYPTO'] as const,historyIntervals:['1m','5m','15m','30m','1h','1wk','1mo','1d'],
+			categories:['STOCK','FOREX','CRYPTO'] as const,supportsExchange:true,historyIntervals:['1m','5m','15m','30m','1h','1wk','1mo','1d'],
 			getQuote:(asset:LiveMarketAsset)=>provider().getQuote(asset),
 			getHistory:(asset:LiveMarketAsset,from:string,to:string,interval:string)=>provider().getHistory(asset,from,to,interval),
 			search:(query:string,limit:number)=>provider().search(query,limit),
@@ -106,12 +124,6 @@ function adapters(keys:MarketProviderKeys):Adapter[]{
 			getQuote:(asset:LiveMarketAsset)=>new FinnhubMarketProvider({apiKey:keys.finnhubApiKey!}).getQuote(asset),
 			getHistory:(asset:LiveMarketAsset,from:string,to:string,interval:string)=>new FinnhubMarketProvider({apiKey:keys.finnhubApiKey!}).getHistory(asset,from,to,interval),
 		}]:[]),
-		...(keys.fmpApiKey?[{
-			id:'fmp' as const,name:'Financial Modeling Prep',key:keys.fmpApiKey,categories:['STOCK','INDEX'] as const,
-			historyIntervals:['1m','5m','15m','30m','1h','1d'],
-			getQuote:(asset:LiveMarketAsset)=>new FinancialModelingPrepMarketProvider({apiKey:keys.fmpApiKey!}).getQuote(asset),
-			getHistory:(asset:LiveMarketAsset,from:string,to:string,interval:string)=>new FinancialModelingPrepMarketProvider({apiKey:keys.fmpApiKey!}).getHistory(asset,from,to,interval),
-		}]:[]),
 		...(keys.alphaVantageApiKey?[{
 			id:'alphaVantage' as const,name:'Alpha Vantage',key:keys.alphaVantageApiKey,categories:['STOCK','FOREX','CRYPTO'] as const,
 			quoteCategories:['STOCK'] as const,
@@ -119,6 +131,28 @@ function adapters(keys:MarketProviderKeys):Adapter[]{
 			getQuote:(asset:LiveMarketAsset)=>new AlphaVantageMarketProvider({apiKey:keys.alphaVantageApiKey!}).getQuote(asset),
 			getHistory:(asset:LiveMarketAsset,from:string,to:string,interval:string)=>new AlphaVantageMarketProvider({apiKey:keys.alphaVantageApiKey!}).getHistory(asset,from,to,interval),
 		}]:[]),
+		...(keys.fmpApiKey?[{
+			id:'fmp' as const,name:'Financial Modeling Prep',key:keys.fmpApiKey,categories:['STOCK','INDEX'] as const,
+			historyIntervals:['1m','5m','15m','30m','1h','1d'],
+			getQuote:(asset:LiveMarketAsset)=>new FinancialModelingPrepMarketProvider({apiKey:keys.fmpApiKey!}).getQuote(asset),
+			getHistory:(asset:LiveMarketAsset,from:string,to:string,interval:string)=>new FinancialModelingPrepMarketProvider({apiKey:keys.fmpApiKey!}).getHistory(asset,from,to,interval),
+		}]:[]),
+		{
+			id:'binance' as const,name:'Binance',key:keys.binanceApiKey||'public',categories:['CRYPTO'] as const,
+			dataExchange:'BINANCE',
+			historyIntervals:['1m','3m','5m','15m','30m','1h','4h','1d','1wk','1mo'],
+			getHistory:(asset:LiveMarketAsset,from:string,to:string,interval:string)=>new BinanceMarketProvider({apiKey:keys.binanceApiKey||''}).getHistory(asset,from,to,interval),
+		},
+		{
+			id:'yahoo',name:'Yahoo Finance',key:'public',categories:['INDEX','STOCK','FOREX','CRYPTO'],
+			dataExchange:'PROVIDER_DEFAULT',
+			historyIntervals:['1d'],
+			getHistory:async(asset:LiveMarketAsset,from:string,to:string)=>{
+				const days=(Date.parse(to)-Date.parse(from))/86_400_000;
+				const range=days<=2?'1d':days<=7?'5d':days<=35?'1mo':days<=100?'3mo':days<=400?'1y':'5y';
+				return getFreeMarketHistory(asset.ticker,range);
+			},
+		},
 	];
 	function provider(){
 		return new TwelveDataMarketProvider({apiKey:keys.twelveDataApiKey,baseUrl:keys.twelveDataBaseUrl});
@@ -130,7 +164,7 @@ function recordFailure(adapter:Adapter,error:unknown,responseTimeMs:number){
 	const errorCode=providerErrorCode(error);
 	const current=providerHealth.get(adapter.id);
 	const sameCredential=current?.fingerprint===fingerprint(adapter.key);
-	const providerUnavailable=['AUTHENTICATION_FAILED','SUBSCRIPTION_RESTRICTED','RATE_LIMITED','NETWORK_OR_TIMEOUT','PROVIDER_SERVER_ERROR'].includes(errorCode);
+	const providerUnavailable=['AUTHENTICATION_FAILED','SUBSCRIPTION_RESTRICTED','RATE_LIMITED','NETWORK_OR_TIMEOUT','PROVIDER_SERVER_ERROR','INVALID_PROVIDER_RESPONSE','PROVIDER_REJECTED'].includes(errorCode);
 	const retryAfter=(error instanceof Error&&'retryAfterMs'in error&&typeof error.retryAfterMs==='number')
 		?error.retryAfterMs:undefined;
 	const rateLimitErrors=(sameCredential?current.rateLimitErrors:0)+(errorCode==='RATE_LIMITED'?1:0);
@@ -170,7 +204,70 @@ function isCircuitOpen(adapter:Adapter){
 }
 
 function symbolFailureKey(adapter:Adapter,operation:'quote'|'history',asset:LiveMarketAsset){
-	return `${adapter.id}:${fingerprint(adapter.key)}:${operation}:${asset.id}`;
+	return `${adapter.id}:${fingerprint(adapter.key)}:${operation}:${asset.exchange??'DEFAULT'}:${asset.ticker}:${asset.id}`;
+}
+
+function isValidQuote(quote:MarketQuote,asset:LiveMarketAsset){
+	const timestamp=Date.parse(quote.updatedAt);
+	return quote.asset.id===asset.id&&Number.isFinite(quote.price)&&quote.price>0&&
+		Number.isFinite(quote.change)&&Number.isFinite(quote.changePercent)&&Number.isFinite(timestamp)&&
+		timestamp<=Date.now()+5_000&&typeof quote.source==='string'&&quote.source.length>0;
+}
+
+function isFreshQuote(quote:MarketQuote,asset:LiveMarketAsset){
+	return isValidQuote(quote,asset)&&Date.now()-Date.parse(quote.updatedAt)<=5*60_000;
+}
+
+function recordQuoteObservation(asset:LiveMarketAsset,quote:MarketQuote){
+	const key=`${asset.exchange??'DEFAULT'}:${asset.ticker}:${asset.id}`;
+	const previous=quoteObservations.get(key);
+	const previousAge=previous?Date.now()-Date.parse(previous.updatedAt):Infinity;
+	if(previous&&previous.source!==quote.source&&previousAge<=5*60_000){
+		const difference=Math.abs(quote.price-previous.price)/Math.max(quote.price,previous.price);
+		if(difference>0.01){
+			recordProviderAnomaly({
+				kind:'QUOTE_DISCREPANCY',symbol:asset.id,preferredSource:previous.source,
+				selectedSource:quote.source,differencePercent:difference*100,occurredAt:new Date().toISOString(),
+			});
+			console.warn('[market-data] Material provider quote discrepancy.',{
+				symbol:asset.id,preferredSource:previous.source,selectedSource:quote.source,
+				differencePercent:Number((difference*100).toFixed(2)),
+			});
+		}
+	}
+	quoteObservations.set(key,{price:quote.price,source:quote.source,updatedAt:quote.updatedAt});
+}
+
+function recordHistoryDiscrepancy(asset:LiveMarketAsset,timeframe:TimeframeId,previous:CachedHistory,next:CachedHistory){
+	if(previous.source===next.source)return;
+	const priorByTime=new Map(previous.candles.map(candle=>[candle.time,candle.close]));
+	const differences=next.candles.flatMap(candle=>{
+		const prior=priorByTime.get(candle.time);
+		return prior===undefined?[]:[Math.abs(candle.close-prior)/Math.max(candle.close,prior)];
+	});
+	const material=differences.filter(difference=>difference>0.01);
+	if(material.length){
+		recordProviderAnomaly({
+			kind:'HISTORY_DISCREPANCY',symbol:asset.id,timeframe,
+			preferredSource:previous.source,selectedSource:next.source,
+			differencePercent:Math.max(...material)*100,occurredAt:new Date().toISOString(),
+		});
+		console.warn('[market-data] Material historical-provider discrepancy.',{
+			symbol:asset.id,timeframe,preferredSource:previous.source,selectedSource:next.source,
+			overlappingCandles:differences.length,materialDifferences:material.length,
+			maxDifferencePercent:Number((Math.max(...material)*100).toFixed(2)),
+		});
+	}
+}
+
+function recordProviderAnomaly(anomaly:ProviderAnomaly){
+	providerAnomalies.push(anomaly);
+	if(providerAnomalies.length>50)providerAnomalies.splice(0,providerAnomalies.length-50);
+}
+
+export function getRecentMarketProviderAnomalies(){
+	const cutoff=Date.now()-24*60*60_000;
+	return providerAnomalies.filter(anomaly=>Date.parse(anomaly.occurredAt)>=cutoff);
 }
 
 function isSymbolCircuitOpen(adapter:Adapter,operation:'quote'|'history',asset:LiveMarketAsset){
@@ -181,7 +278,7 @@ function isSymbolSpecificFailure(error:unknown){
 	const code=providerErrorCode(error);
 	const status=error&&typeof error==='object'&&'status'in error&&typeof error.status==='number'
 		?error.status:undefined;
-	return code==='INVALID_PROVIDER_RESPONSE'||code==='PROVIDER_REJECTED'||status===400||status===404;
+	return code==='INVALID_PROVIDER_RESPONSE'||code==='PROVIDER_REJECTED'||code==='NO_HISTORICAL_DATA'||status===400||status===404;
 }
 
 class ProviderCircuitOpenError extends Error{
@@ -224,96 +321,162 @@ async function attempt<T>(
 }
 
 export async function getConfiguredMarketQuote(asset:LiveMarketAsset,keys:MarketProviderKeys):Promise<MarketQuote|null>{
-	const candidates=adapters(keys).filter(adapter=>(adapter.quoteCategories??adapter.categories).includes(asset.type)&&adapter.getQuote);
+	const candidates=adapters(keys).filter(adapter=>
+		(adapter.id!=='twelveData'||process.env.NODE_ENV!=='production'||keys.productionLicenseConfirmed)&&
+		(adapter.quoteCategories??adapter.categories).includes(asset.type)&&adapter.getQuote,
+	);
 	if(!candidates.length)return null;
-	if(process.env.NODE_ENV==='production'&&!keys.productionLicenseConfirmed)return null;
-	if(keys.twelveDataApiKey){
+	if(keys.twelveDataApiKey&&(process.env.NODE_ENV!=='production'||keys.productionLicenseConfirmed)){
 		const tick=getLatestTwelveDataPrice(asset);
-		if(tick)return {
+		if(tick&&Date.now()-Date.parse(tick.updatedAt)<=5*60_000){
+			const quote:MarketQuote={
 			asset,price:tick.price,bid:tick.bid,ask:tick.ask,change:0,changePercent:0,changeKnown:false,
 			marketStatus:'UNKNOWN',previousClose:null,open:null,volume:tick.volume,dayLow:null,dayHigh:null,
 			fiftyTwoWeekLow:null,fiftyTwoWeekHigh:null,updatedAt:tick.updatedAt,isStale:false,
 			sparkline:[],source:tick.source,
-		};
+			};
+			recordQuoteObservation(asset,quote);
+			return quote;
+		}
 	}
-	let timedOutProviderFallbackUsed=false;
+	let staleQuote:MarketQuote|null=null;
 	for(const adapter of candidates){
 		if(isCircuitOpen(adapter)||isSymbolCircuitOpen(adapter,'quote',asset))continue;
-		const cacheKey=`${adapter.id}:${fingerprint(adapter.key)}:${asset.id}`;
+		const cacheKey=`${adapter.id}:${fingerprint(adapter.key)}:${asset.exchange??'DEFAULT'}:${asset.ticker}:${asset.id}`;
 		const cached=quoteCache.get(cacheKey);
-		if(cached)return cached;
+		if(cached){
+			if(isFreshQuote(cached,asset)){recordQuoteObservation(asset,cached);return cached}
+			if(isValidQuote(cached,asset)&&
+				(!staleQuote||Date.parse(cached.updatedAt)>Date.parse(staleQuote.updatedAt))){
+				staleQuote={...cached,isStale:true,staleReason:'Provider quote is older than five minutes.'};
+			}
+		}
 		const pending=pendingQuoteRequests.get(cacheKey);
 		if(pending){
-			try{return await pending}catch{continue}
+			try{
+				const quote=await pending;
+				if(isFreshQuote(quote,asset)){recordQuoteObservation(asset,quote);return quote}
+				if(isValidQuote(quote,asset)&&(!staleQuote||Date.parse(quote.updatedAt)>Date.parse(staleQuote.updatedAt))){
+					staleQuote={...quote,isStale:true,staleReason:'Provider quote is older than five minutes.'};
+				}
+			}catch{continue}
+			continue;
 		}
-		const request=attempt(adapter,()=>adapter.getQuote!(asset),5,()=>isSymbolCircuitOpen(adapter,'quote',asset));
+		const request=attempt(adapter,async()=>{
+			const quote=await adapter.getQuote!(asset);
+			if(!isValidQuote(quote,asset)){
+				throw new Error('INVALID_PROVIDER_RESPONSE');
+			}
+			return quote;
+		},5,()=>isSymbolCircuitOpen(adapter,'quote',asset));
 		pendingQuoteRequests.set(cacheKey,request);
 		try{
 			const quote=await request;
 			quoteCache.set(cacheKey,quote);
-			return quote;
+			recordQuoteObservation(asset,quote);
+			if(isFreshQuote(quote,asset))return quote;
+			if(isValidQuote(quote,asset)&&(!staleQuote||Date.parse(quote.updatedAt)>Date.parse(staleQuote.updatedAt))){
+				staleQuote={...quote,isStale:true,staleReason:'Provider quote is older than five minutes.'};
+			}
 		}catch(error){
 			if(errorCode(error)==='CIRCUIT_OPEN'||errorCode(error)==='SYMBOL_CIRCUIT_OPEN')continue;
 			if(isSymbolSpecificFailure(error))symbolFailures.set(symbolFailureKey(adapter,'quote',asset),true);
 			logProviderFailure(adapter,asset.id,error);
-			if(providerErrorCode(error)==='NETWORK_OR_TIMEOUT'){
-				if(timedOutProviderFallbackUsed)break;
-				timedOutProviderFallbackUsed=true;
-			}
 		}finally{
 			if(pendingQuoteRequests.get(cacheKey)===request)pendingQuoteRequests.delete(cacheKey);
 		}
 	}
-	return null;
+	return staleQuote;
 }
 
 export async function getConfiguredMarketHistory(
 	asset:LiveMarketAsset,timeframe:TimeframeId,keys:MarketProviderKeys,
-):Promise<{candles:MarketCandle[];source:string}|null>{
+):Promise<{candles:MarketCandle[];source:string;exchange:string|null;isStale:boolean;staleReason?:string}|null>{
 	const selection=TIMEFRAMES.find(item=>item.id===timeframe)??TIMEFRAMES[0];
 	const end=new Date();
 	const daysByRange:Record<string,number>={'1d':1,'5d':5,'1mo':31,'3mo':92,'1y':366,'5y':1827};
 	const start=selection.range==='ytd'
 		?new Date(Date.UTC(end.getUTCFullYear(),0,1))
 		:new Date(end.getTime()-(daysByRange[selection.range]??1)*86_400_000);
-	const candidates=adapters(keys).filter(adapter=>adapter.categories.includes(asset.type)&&adapter.getHistory&&(
-		!adapter.historyIntervals||adapter.historyIntervals.includes(selection.interval)||
-		selection.interval==='3m'&&adapter.historyIntervals.includes('1m')||
-		(['1wk','1mo'].includes(selection.interval)&&adapter.historyIntervals.includes('1d'))
-	));
-	if(!candidates.length)return null;
-	if(process.env.NODE_ENV==='production'&&!keys.productionLicenseConfirmed)return null;
-	for(const adapter of candidates){
-		if(isCircuitOpen(adapter)||isSymbolCircuitOpen(adapter,'history',asset))continue;
-		const cacheKey=`${adapter.id}:${fingerprint(adapter.key)}:${asset.id}:${timeframe}`;
-		const cached=historyCache.get(cacheKey);
-		if(cached)return {candles:await cached,source:adapter.name};
+	const candidates=adapters(keys).filter(adapter=>
+		adapter.getHistory&&adapter.categories.includes(asset.type)&&(!asset.exchange||adapter.supportsExchange)&&
+		(adapter.id!=='binance'||supportsBinanceHistoryAsset(asset))&&
+		(adapter.id!=='twelveData'||process.env.NODE_ENV!=='production'||keys.productionLicenseConfirmed),
+	);
+	const providerScope=candidates.map(adapter=>`${adapter.id}:${fingerprint(adapter.key)}`).join(',');
+	const cacheKey=`${providerScope}:${asset.exchange??'DEFAULT'}:${asset.ticker}:${asset.id}:${timeframe}:${selection.interval}`;
+	const cached=historyCache.get(cacheKey);
+	if(cached&&cached.freshUntil>Date.now()){
+		return {candles:cached.candles,source:cached.source,exchange:cached.exchange,isStale:false};
+	}
+	const pending=pendingHistoryRequests.get(cacheKey);
+	if(pending){
 		try{
-			const pending=attempt(adapter,async()=>{
-				const sourceInterval=selection.interval==='4h'?'1h':
-					selection.interval==='3m'&&adapter.historyIntervals&&!adapter.historyIntervals.includes('3m')?'1m':
-					adapter.historyIntervals&&!adapter.historyIntervals.includes(selection.interval)&&(['1wk','1mo'].includes(selection.interval))
-						?'1d':selection.interval;
-				const candles=await adapter.getHistory!(asset,start.toISOString(),end.toISOString(),sourceInterval);
-				if(selection.interval==='3m')return aggregateChartCandles(candles,'3m');
-				if(selection.interval==='4h')return aggregateChartCandles(candles,'4h');
-				if(sourceInterval!==selection.interval&&(['1wk','1mo'].includes(selection.interval))){
-					return aggregateChartCandles(candles,selection.interval as '1wk'|'1mo');
-				}
-				return normalizeChartCandles(candles);
-			},0,()=>isSymbolCircuitOpen(adapter,'history',asset));
-			historyCache.set(cacheKey,pending);
-			let candles:MarketCandle[];
-			try{candles=await pending}catch(error){historyCache.delete(cacheKey);throw error}
-			if(!candles.length){historyCache.delete(cacheKey);throw new Error('NO_HISTORICAL_DATA')}
-			return {candles,source:adapter.name};
-		}catch(error){
-			if(errorCode(error)==='CIRCUIT_OPEN'||errorCode(error)==='SYMBOL_CIRCUIT_OPEN')continue;
-			if(isSymbolSpecificFailure(error))symbolFailures.set(symbolFailureKey(adapter,'history',asset),true);
-			logProviderFailure(adapter,asset.id,error);
+			const result=await pending;
+			return {candles:result.candles,source:result.source,exchange:result.exchange,isStale:false};
+		}catch{
+			return cached?{
+				candles:cached.candles,source:cached.source,exchange:cached.exchange,isStale:true,
+				staleReason:'All configured historical-data providers failed; showing the last known dataset.',
+			}:null;
 		}
 	}
-	return null;
+	const request=(async():Promise<CachedHistory>=>{
+		for(const adapter of candidates){
+			const intervals=adapter.historyIntervals;
+			const sourceInterval=selection.interval==='3m'&&intervals&&!intervals.includes('3m')&&intervals.includes('1m')?'1m':
+				selection.interval==='4h'&&intervals&&!intervals.includes('4h')&&intervals.includes('1h')?'1h':
+				(['1wk','1mo'].includes(selection.interval)&&intervals&&!intervals.includes(selection.interval)&&intervals.includes('1d')
+					?'1d':selection.interval);
+			const supported=!intervals||intervals.includes(sourceInterval);
+			if(!supported)continue;
+			if(isCircuitOpen(adapter)||isSymbolCircuitOpen(adapter,'history',asset))continue;
+			try{
+				const candles=await attempt(adapter,async()=>{
+					const raw=await adapter.getHistory!(asset,start.toISOString(),end.toISOString(),sourceInterval);
+					const normalized=normalizeChartCandles(raw);
+					if(!raw.length||normalized.length!==raw.length)throw new Error('NO_HISTORICAL_DATA');
+					if(normalized.some(candle=>candle.time*1_000>end.getTime()+5_000)){
+						throw new Error('INVALID_PROVIDER_RESPONSE');
+					}
+					if(sourceInterval==='1m'&&selection.interval==='3m')return aggregateChartCandles(normalized,'3m');
+					if(sourceInterval==='1h'&&selection.interval==='4h')return aggregateChartCandles(normalized,'4h');
+					if(sourceInterval==='1d'&&['1wk','1mo'].includes(selection.interval)){
+						return aggregateChartCandles(normalized,selection.interval as '1wk'|'1mo');
+					}
+					return normalized;
+				},0,()=>isSymbolCircuitOpen(adapter,'history',asset));
+				if(!candles.length)throw new Error('NO_HISTORICAL_DATA');
+				const historyTtlMs=Math.min(5*60_000,Math.max(15_000,chartIntervalSeconds(selection.interval)*1_000/4));
+				const result={
+					candles,source:adapter.name,
+					exchange:asset.exchange??adapter.dataExchange??'PROVIDER_DEFAULT',
+					freshUntil:Date.now()+historyTtlMs,
+				};
+				if(cached)recordHistoryDiscrepancy(asset,timeframe,cached,result);
+				historyCache.set(cacheKey,result);
+				return result;
+			}catch(error){
+				if(errorCode(error)==='CIRCUIT_OPEN'||errorCode(error)==='SYMBOL_CIRCUIT_OPEN')continue;
+				if(isSymbolSpecificFailure(error))symbolFailures.set(symbolFailureKey(adapter,'history',asset),true);
+				logProviderFailure(adapter,asset.id,error);
+			}
+		}
+		throw new Error('NO_HISTORICAL_DATA');
+	})();
+	pendingHistoryRequests.set(cacheKey,request);
+	try{
+		const result=await request;
+		return {candles:result.candles,source:result.source,exchange:result.exchange,isStale:false};
+	}catch{
+		if(!cached)return null;
+		return {
+			candles:cached.candles,source:cached.source,exchange:cached.exchange,isStale:true,
+			staleReason:'All configured historical-data providers failed; showing the last known dataset.',
+		};
+	}finally{
+		if(pendingHistoryRequests.get(cacheKey)===request)pendingHistoryRequests.delete(cacheKey);
+	}
 }
 
 function providerErrorCode(error:unknown){

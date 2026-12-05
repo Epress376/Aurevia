@@ -51,7 +51,7 @@ export async function GET(){
   const paperAvailableBalance=Prisma.Decimal.max(zero(),cashBalance.minus(pendingWithdrawals).minus(paperCollateral.committed));
   const availableCashBalance=paperAvailableBalance;
   const providerMarks=new Map<string,{price:Prisma.Decimal;quotedAt:Date;source:string;isStale:boolean}>();
-  if(mode===AccountMode.REAL&&positions.length){
+  if(positions.length){
    const configuration=getServerConfiguration();
    const marketProviders=getAdditionalMarketProviderKeys(configuration.marketData);
    const instruments=[...new Map(positions.map(position=>[position.instrumentId,position.instrument])).values()];
@@ -61,7 +61,7 @@ export async function GET(){
     if(asset){
      try{
       const quote=await getMarketQuoteWithFallback(asset,marketProviders);
-      if(quote&&(isExternalMarketDataSource(quote.source)||quote.source==='Aurevia Internal')){
+      if(quote&&isExternalMarketDataSource(quote.source)){
        return {instrumentId:instrument.id,price:new Prisma.Decimal(quote.price),quotedAt:new Date(quote.updatedAt),source:quote.source,isStale:quote.isStale===true};
       }
      }catch{/* fall through to free APIs */}
@@ -81,13 +81,6 @@ export async function GET(){
    for(const quote of quotes)if(quote)providerMarks.set(quote.instrumentId,quote);
   }
   const positionValuation=(position:typeof positions[number])=>{
-   if(mode===AccountMode.DEMO){
-    const currentPrice=position.instrument.price;
-    const marketValue=currentPrice.mul(position.quantity);
-    const direction=position.side==='BUY'?1:-1;
-    const unrealizedPnl=position.entryPrice.mul(-direction).plus(currentPrice.mul(direction)).mul(position.quantity);
-    return {currentPrice,marketValue,unrealizedPnl,valuationStatus:'CURRENT' as const,valuationAsOf:position.instrument.updatedAt,valuationSource:'DEMO simulation'};
-   }
    const mark=providerMarks.get(position.instrumentId);
    if(!mark)return {currentPrice:null,marketValue:null,unrealizedPnl:null,valuationStatus:'UNAVAILABLE' as const,valuationAsOf:null,valuationSource:null};
    // Prefer live free/configured quotes even if slightly aged so portfolio never shows empty values when a price exists
@@ -130,7 +123,7 @@ export async function GET(){
   const allPositions=[...valuedPositions,...backedPaperPositions];
   const currentPositionCount=allPositions.filter(position=>position.valuationStatus==='CURRENT').length;
   const positionValuationStatus=allPositions.length===0?'NOT_APPLICABLE':currentPositionCount===allPositions.length?'CURRENT':currentPositionCount>0?'PARTIAL':allPositions.some(position=>position.valuationStatus==='STALE')?'STALE':'UNAVAILABLE';
-  const missingPositionMark=mode===AccountMode.REAL&&allPositions.some(position=>position.valuationStatus!=='CURRENT');
+  const missingPositionMark=allPositions.some(position=>position.valuationStatus!=='CURRENT');
   const positionValue=missingPositionMark?null:allPositions.reduce((sum,position)=>sum.plus(position.marketValue??0),zero());
   const unrealizedPnl=missingPositionMark?null:allPositions.reduce((sum,position)=>sum.plus(position.unrealizedPnl??0),zero());
   const investedRequests=investments.filter(item=>activeInvestmentStatuses.has(item.status));
@@ -200,11 +193,10 @@ export async function GET(){
    .plus(investedRequests.reduce((sum,item)=>sum.plus(item.amount),zero()));
   const hasInternalMarks=allPositions.some(position=>position.valuationSource==='Aurevia Internal');
   const onlyInternalMarks=allPositions.length>0&&allPositions.every(position=>position.valuationSource==='Aurevia Internal');
-  const marketDataMode=mode===AccountMode.DEMO?'SIMULATED'
-   :allPositions.length===0?'LEDGER_ONLY'
+  const marketDataMode=allPositions.length===0?'LEDGER_ONLY'
    :hasInternalMarks?positionValuationStatus==='CURRENT'?(onlyInternalMarks?'INTERNAL_SIMULATED':'MIXED_MARKS'):'PARTIAL_SIMULATED'
-   :positionValuationStatus==='CURRENT'?'LIVE_PROVIDER':positionValuationStatus==='PARTIAL'?'PARTIAL_PROVIDER':'PROVIDER_UNAVAILABLE';
-  const response={accountMode:mode,currency:'USD',cashBalance,availableCashBalance,positionValue,positionValuationStatus,investmentValue,totalValue,realizedPnl,unrealizedPnl,totalPnl,returnPercent,dailyPnl,dailyPercent,positions:valuedPositions,paperPositions,paperPositionValue:currentlyValuedPaperPositions.length?paperPositionValue:null,paperUnrealizedPnl:currentlyValuedPaperPositions.length?paperUnrealizedPnl:null,paperValuation:{status:paperValuationStatus,valuedCount:currentlyValuedPaperPositions.length,openCount:paperPositions.length},unreconciledPaperPositionCount:paperPositions.filter(position=>!position.walletBacked).length,paperReservedBalance:paperCollateral.committed,paperAvailableBalance,investments,holdings,totalInvested,totalCurrentValue:totalValue,allocations,recentFunding,availableOpportunities,topGainers:rankedPositions.slice(0,3),topLosers:rankedPositions.slice(-3).reverse(),performance:performance.toReversed(),marketDataMode,externalValuationAvailable:mode===AccountMode.REAL&&allPositions.length>0&&positionValuationStatus==='CURRENT'&&!hasInternalMarks};
+   :positionValuationStatus==='CURRENT'?'EXTERNAL_PROVIDER':positionValuationStatus==='PARTIAL'?'PARTIAL_PROVIDER':'PROVIDER_UNAVAILABLE';
+  const response={accountMode:mode,currency:'USD',cashBalance,availableCashBalance,positionValue,positionValuationStatus,investmentValue,totalValue,realizedPnl,unrealizedPnl,totalPnl,returnPercent,dailyPnl,dailyPercent,positions:valuedPositions,paperPositions,paperPositionValue:currentlyValuedPaperPositions.length?paperPositionValue:null,paperUnrealizedPnl:currentlyValuedPaperPositions.length?paperUnrealizedPnl:null,paperValuation:{status:paperValuationStatus,valuedCount:currentlyValuedPaperPositions.length,openCount:paperPositions.length},unreconciledPaperPositionCount:paperPositions.filter(position=>!position.walletBacked).length,paperReservedBalance:paperCollateral.committed,paperAvailableBalance,investments,holdings,totalInvested,totalCurrentValue:totalValue,allocations,recentFunding,availableOpportunities,topGainers:rankedPositions.slice(0,3),topLosers:rankedPositions.slice(-3).reverse(),performance:performance.toReversed(),marketDataMode,externalValuationAvailable:allPositions.length>0&&positionValuationStatus==='CURRENT'&&!hasInternalMarks};
   return NextResponse.json(jsonSafe(response),{headers:{'Cache-Control':'private, no-store'}});
  }catch(error){
   return NextResponse.json({error:error instanceof Error&&error.message==='UNAUTHORIZED'?'Unauthorized':'Portfolio data is temporarily unavailable.'},{status:error instanceof Error&&error.message==='UNAUTHORIZED'?401:503,headers:{'Cache-Control':'private, no-store'}});

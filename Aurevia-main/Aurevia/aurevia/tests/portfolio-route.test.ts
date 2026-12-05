@@ -175,7 +175,7 @@ describe('portfolio route provider valuation',()=>{
 		expect(mocks.snapshotUpsert).not.toHaveBeenCalled();
 	});
 
-	it('values supported REAL positions from fresh internal simulated marks and labels them',async()=>{
+	it('leaves REAL positions unvalued when only an internal simulated mark is available',async()=>{
 		mocks.positionFindMany.mockResolvedValue([{...paperPosition(new Date()),providerName:null}]);
 		mocks.marketQuote.mockResolvedValue({
 			price:110,updatedAt:new Date().toISOString(),source:'Aurevia Internal',isStale:false,
@@ -186,10 +186,10 @@ describe('portfolio route provider valuation',()=>{
 
 		expect(response.status).toBe(200);
 		expect(result.positions[0]).toMatchObject({
-			currentPrice:'110',marketValue:'220',valuationStatus:'CURRENT',valuationSource:'Aurevia Internal',
+			currentPrice:null,marketValue:null,valuationStatus:'UNAVAILABLE',valuationSource:null,
 		});
-		expect(result.totalValue).toBe('470');
-		expect(result.marketDataMode).toBe('INTERNAL_SIMULATED');
+		expect(result.totalValue).toBeNull();
+		expect(result.marketDataMode).toBe('PROVIDER_UNAVAILABLE');
 		expect(result.externalValuationAvailable).toBe(false);
 	});
 
@@ -204,7 +204,7 @@ describe('portfolio route provider valuation',()=>{
 		expect(result.positionValue).toBe('220');
 		expect(result.totalValue).toBe('470');
 		expect(result.unrealizedPnl).toBe('20');
-		expect(result.marketDataMode).toBe('LIVE_PROVIDER');
+		expect(result.marketDataMode).toBe('EXTERNAL_PROVIDER');
 		expect(mocks.snapshotUpsert).toHaveBeenCalledOnce();
 	});
 

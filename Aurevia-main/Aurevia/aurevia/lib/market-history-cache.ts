@@ -1,4 +1,4 @@
-import {TIMEFRAMES,type MarketCandle,type MarketQuote,type TimeframeId} from '@/lib/live-market';
+import {isExternalMarketDataSource,TIMEFRAMES,type MarketCandle,type MarketQuote,type TimeframeId} from '@/lib/live-market';
 
 export type MarketHistoryResponse={
 	quote:MarketQuote|null;
@@ -6,6 +6,9 @@ export type MarketHistoryResponse={
 	timeframe:TimeframeId;
 	interval:string;
 	source:string;
+	exchange?:string|null;
+	isStale?:boolean;
+	staleReason?:string;
 	isCached?:boolean;
 	cachedAt?:string;
 };
@@ -18,25 +21,31 @@ const maximumEntries=8;
 const maximumCandles=5_000;
 const maximumAgeMs=7*24*60*60_000;
 
-export function marketHistoryCacheKey(symbol:string,timeframe:TimeframeId){
-	return `${symbol}:${timeframe}`;
+export function marketHistoryCacheKey(provider:string,exchange:string|undefined,symbol:string,timeframe:TimeframeId){
+	return `${provider.trim().toUpperCase()}:${exchange?.trim().toUpperCase()||'DEFAULT'}:${symbol.trim().toUpperCase()}:${timeframe}`;
 }
 
 function isMarketHistoryResponse(value:unknown):value is MarketHistoryResponse{
 	if(!value||typeof value!=='object')return false;
 	const response=value as Partial<MarketHistoryResponse>;
-	return TIMEFRAMES.some(timeframe=>timeframe.id===response.timeframe)
+	return typeof response.source==='string'&&isExternalMarketDataSource(response.source)
+		&&TIMEFRAMES.some(timeframe=>timeframe.id===response.timeframe)
 		&&typeof response.interval==='string'
-		&&typeof response.source==='string'
+		&&(response.exchange===undefined||response.exchange===null||typeof response.exchange==='string')
+		&&(response.isStale===undefined||typeof response.isStale==='boolean')
 		&&response.quote===null
 		&&Array.isArray(response.candles)
 		&&response.candles.length<=maximumCandles
-		&&response.candles.every(candle=>{
+		&&response.candles.every((candle,index)=>{
 			if(!candle||typeof candle!=='object')return false;
 			const item=candle as MarketCandle;
-			return Number.isFinite(item.time)&&item.time>0
+			const previous=response.candles?.[index-1];
+			return Number.isFinite(item.time)&&Number.isInteger(item.time)&&item.time>0
 				&&[item.open,item.high,item.low,item.close].every(price=>Number.isFinite(price)&&price>0)
-				&&(item.volume===null||Number.isFinite(item.volume));
+				&&item.high>=Math.max(item.open,item.close,item.low)
+				&&item.low<=Math.min(item.open,item.close,item.high)
+				&&(item.volume===null||Number.isFinite(item.volume)&&item.volume>=0)
+				&&(!previous||previous.time<item.time);
 		});
 }
 
@@ -58,7 +67,11 @@ export function readMarketHistoryCache(
 ):MarketHistoryResponse|undefined{
 	const entry=readEntries(storage).find(item=>item.key===key);
 	if(!entry||now-entry.savedAt>maximumAgeMs||entry.savedAt>now)return undefined;
-	return {...entry.data,isCached:true,cachedAt:new Date(entry.savedAt).toISOString()};
+	return {
+		...entry.data,isCached:true,isStale:true,
+		staleReason:'Showing locally cached historical data while external providers refresh.',
+		cachedAt:new Date(entry.savedAt).toISOString(),
+	};
 }
 
 export function writeMarketHistoryCache(

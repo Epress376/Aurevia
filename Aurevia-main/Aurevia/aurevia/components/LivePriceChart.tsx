@@ -6,7 +6,7 @@ import {
 	CandlestickSeries,ColorType,CrosshairMode,HistogramSeries,LineSeries,LineStyle,createChart,
 	type IChartApi,type IPriceLine,type ISeriesApi,type UTCTimestamp,
 } from 'lightweight-charts';
-import {CHART_TIMEFRAMES,TIMEFRAMES,type MarketCandle,type MarketQuote,type TimeframeId,isMarketExecutionQuoteSource} from '@/lib/live-market';
+import {CHART_TIMEFRAMES,TIMEFRAMES,isExternalMarketDataSource,type MarketCandle,type MarketQuote,type TimeframeId} from '@/lib/live-market';
 import {chartIntervalSeconds,chartPricePrecision,initialChartLogicalRange,normalizeChartCandles,updateChartCandle,type ChartCandle} from '@/lib/chart-candles';
 import {readChartTheme} from '@/lib/chart-theme';
 import {getOrCreateDeviceId,readWorkspaceState,workspaceStorageKey,writeWorkspaceState} from '@/lib/workspace-persistence';
@@ -16,7 +16,7 @@ type CandleSeries=ISeriesApi<'Candlestick'>;
 type LineSeriesApi=ISeriesApi<'Line'>;
 type IndicatorValue={time:number;value:number};
 
-export default function LivePriceChart({candles,quote,timeframe,interval,loading,error,source,allowSimulatedHistory=false,quoteOnly=false,restoreSavedTimeframe=false,onTimeframeChange,onBuy,onSell}:{candles:MarketCandle[];quote?:MarketQuote;timeframe:TimeframeId;interval?:string;loading:boolean;error:string;source?:string;allowSimulatedHistory?:boolean;quoteOnly?:boolean;restoreSavedTimeframe?:boolean;onTimeframeChange:(timeframe:TimeframeId)=>void;onBuy?:()=>void;onSell?:()=>void}){
+export default function LivePriceChart({candles,quote,timeframe,interval,loading,error,source,historyStale=false,assetId,quoteOnly=false,restoreSavedTimeframe=false,onTimeframeChange,onBuy,onSell}:{candles:MarketCandle[];quote?:MarketQuote;timeframe:TimeframeId;interval?:string;loading:boolean;error:string;source?:string;historyStale?:boolean;assetId?:string;quoteOnly?:boolean;restoreSavedTimeframe?:boolean;onTimeframeChange:(timeframe:TimeframeId)=>void;onBuy?:()=>void;onSell?:()=>void}){
 	const {data:session}=useSession();
 	const userId=session?.user?.id;
 	const wrap=useRef<HTMLDivElement>(null);
@@ -130,17 +130,15 @@ export default function LivePriceChart({candles,quote,timeframe,interval,loading
 		}
 	},[autoFollow,showAverages,showMacd,showRsi,showVolume,workspaceKey,workspaceReady]);
 
-	const providerHistory=!!source&&isMarketExecutionQuoteSource(source)&&source!=='Aurevia Internal';
-	const simulatedHistory=allowSimulatedHistory&&(source==='Aurevia Internal'||source==='Aurevia DEMO');
-	const internalHistory=allowSimulatedHistory&&source==='Aurevia Internal';
-	const chartHistoryAvailable=providerHistory||simulatedHistory||internalHistory;
+	const providerHistory=!!source&&isExternalMarketDataSource(source);
+	const chartHistoryAvailable=providerHistory;
 	const displayCandles=useMemo(()=>chartHistoryAvailable?normalizeChartCandles(candles):[],[candles,chartHistoryAvailable]);
 	const pricePrecision=useMemo(()=>chartPricePrecision(displayCandles,quote?.asset.type,quote?.price),[displayCandles,quote?.asset.type,quote?.price]);
 	const activeInterval=interval||TIMEFRAMES.find(item=>item.id===timeframe)?.interval||'1m';
 	const candleIntervalSeconds=chartIntervalSeconds(activeInterval);
 	const quoteTimestamp=quote?Date.parse(quote.updatedAt):NaN;
 	const quoteAge=now===null?Infinity:now-quoteTimestamp;
-	const quoteIsUsable=!!quote&&isMarketExecutionQuoteSource(quote.source)&&
+	const quoteIsUsable=!!quote&&providerHistory&&quote.source===source&&(!assetId||quote.asset.id===assetId)&&
 		Number.isFinite(quoteTimestamp)&&Number.isFinite(quote.price)&&quote.price>0&&quoteAge<=24*60*60_000&&quoteAge>=-5_000;
 	const quoteIsCurrent=quoteIsUsable&&!quote?.isStale&&quoteAge<=60_000;
 	const quotePrice=chartHistoryAvailable&&quoteIsUsable?quote?.price:undefined;
@@ -489,7 +487,7 @@ export default function LivePriceChart({candles,quote,timeframe,interval,loading
 	}
 
 	const shown=hovered||currentCandle||displayCandles[displayCandles.length-1];
-	const marketStatus=quoteOnly?'QUOTE ONLY':simulatedHistory?'SIMULATED':quoteIsCurrent?'CURRENT':quotePrice!==undefined?'DELAYED':providerHistory?'HISTORY':'UNAVAILABLE';
+	const marketStatus=historyStale?'STALE':quoteOnly?'QUOTE ONLY':quoteIsCurrent?'CURRENT':quotePrice!==undefined?'DELAYED':providerHistory?'HISTORY':'UNAVAILABLE';
 	const unavailableMessage=!chartHistoryAvailable&&source
 		?`Provider-backed candles are unavailable (${source} is indicative, not live market history).`
 		:!source?'Market data source is unavailable.':undefined;

@@ -1,5 +1,5 @@
 import {NextResponse} from 'next/server';
-import {getMarketAsset,getMarketAssetForTradingSymbol,MarketDataError,TIMEFRAMES,type MarketHistoryDiagnostics,type TimeframeId} from '@/lib/live-market';
+import {getMarketAsset, getMarketAssetForTradingSymbol,isExternalMarketDataSource,MarketDataError,TIMEFRAMES,type MarketHistoryDiagnostics,type TimeframeId} from '@/lib/live-market';
 import {getServerConfiguration} from '@/lib/config/env';
 import {getAdditionalMarketProviderKeys,getMarketHistoryWithFallback} from '@/lib/market-data-service';
 
@@ -16,7 +16,12 @@ export async function GET(request:Request,{params}:{params:Promise<{symbol:strin
   try{
     const config=getServerConfiguration();
     const history=await getMarketHistoryWithFallback(asset,requested as TimeframeId,getAdditionalMarketProviderKeys(config.marketData));
-    return NextResponse.json(history,{headers:{'Cache-Control':'public, s-maxage=15, stale-while-revalidate=30'}});
+    if(!history.candles.length||!isExternalMarketDataSource(history.source)){
+      throw new MarketDataError('External historical candles are unavailable.',503);
+    }
+    return NextResponse.json(history,{headers:{
+      'Cache-Control':history.isStale?'private, no-store':'public, s-maxage=15, stale-while-revalidate=30',
+    }});
   }catch(error){
     const diagnostics=error instanceof MarketDataError?error.diagnostics:undefined;
     return NextResponse.json({

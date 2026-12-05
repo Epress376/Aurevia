@@ -18,6 +18,7 @@ import {rateLimit} from '@/lib/rate-limit';
 import {isIP} from 'node:net';
 import {openAiChat,NOVA_SYSTEM_PROMPT} from '@/lib/openai-client';
 import {removeSimulatedLabels} from '@/lib/display-copy';
+import {resolveExecutionQuote} from '@/lib/orders';
 
 const schema=z.object({
 	question:z.string().trim().min(1).max(800),
@@ -114,25 +115,25 @@ export async function POST(request:Request){
 						if(sellable<orderIntent.quantity){
 							orderAnswer=`The requested ${orderIntent.quantity} ${instrument.symbol} exceeds your available DEMO sell quantity${sellable>0?` of ${sellable}`:''}. No order has been created.`;
 						}else{
-							const expectedPrice=Number(instrument.price);
-							if(!Number.isFinite(expectedPrice)||expectedPrice<=0){
-								orderAnswer=`A valid DEMO reference price is unavailable for ${instrument.symbol}. No order has been created.`;
-							}else{
-								const observedAt=new Date().toISOString();
-								orderDraft={instrumentId:instrument.id,symbol:instrument.symbol,side:orderIntent.side,type:'MARKET',quantity:orderIntent.quantity,expectedPrice,observedAt,estimatedValue:Number((expectedPrice*orderIntent.quantity).toFixed(6)),accountMode:'DEMO'};
-								orderAnswer=`I prepared a DEMO-only market order preview for ${orderIntent.side} ${orderIntent.quantity} ${instrument.symbol} at the current internal reference price. Estimated notional: ${orderDraft.estimatedValue}. This is a DEMO order, the price can change before submission, and the order is not placed until you explicitly confirm below.`;
-								await db.auditLog.create({data:{actorId:userId,action:'NOVA_DEMO_ORDER_PREPARED',entity:'NOVA_ACTIVITY',entityId:input.conversationId||null,metadata:{eventTypes:['DEMO_ORDER_PREPARED'],accountMode:'DEMO',symbol:instrument.symbol,externalAction:false,providerResult:'not-applicable'}}});
+							try{
+								const quote=await resolveExecutionQuote(instrument.symbol,orderIntent.side);
+								const expectedPrice=quote.price;
+								orderDraft={instrumentId:instrument.id,symbol:instrument.symbol,side:orderIntent.side,type:'MARKET',quantity:orderIntent.quantity,expectedPrice,observedAt:quote.updatedAt,estimatedValue:Number((expectedPrice*orderIntent.quantity).toFixed(6)),accountMode:'DEMO'};
+								orderAnswer=`I prepared a DEMO-only market order preview for ${orderIntent.side} ${orderIntent.quantity} ${instrument.symbol} using the fresh ${quote.source} quote. Estimated notional: ${orderDraft.estimatedValue}. The order executes only in Aurevia's internal simulated account after you explicitly confirm.`;
+								await db.auditLog.create({data:{actorId:userId,action:'NOVA_DEMO_ORDER_PREPARED',entity:'NOVA_ACTIVITY',entityId:input.conversationId||null,metadata:{eventTypes:['DEMO_ORDER_PREPARED'],accountMode:'DEMO',symbol:instrument.symbol,marketDataProvider:quote.source,marketQuoteTimestamp:quote.updatedAt,externalAction:false,providerResult:'quote-returned'}}});
+							}catch{
+								orderAnswer=`A fresh external market quote is unavailable for ${instrument.symbol}. No DEMO order preview or order has been created.`;
 							}
 						}
 					}else{
-						const expectedPrice=Number(instrument.price);
-						if(!Number.isFinite(expectedPrice)||expectedPrice<=0){
-							orderAnswer=`A valid DEMO reference price is unavailable for ${instrument.symbol}. No order has been created.`;
-						}else{
-							const observedAt=new Date().toISOString();
-							orderDraft={instrumentId:instrument.id,symbol:instrument.symbol,side:orderIntent.side,type:'MARKET',quantity:orderIntent.quantity,expectedPrice,observedAt,estimatedValue:Number((expectedPrice*orderIntent.quantity).toFixed(6)),accountMode:'DEMO'};
-							orderAnswer=`I prepared a DEMO-only market order preview for ${orderIntent.side} ${orderIntent.quantity} ${instrument.symbol} at the current internal reference price. Estimated notional: ${orderDraft.estimatedValue}. This is a DEMO order, the price can change before submission, and the order is not placed until you explicitly confirm below.`;
-							await db.auditLog.create({data:{actorId:userId,action:'NOVA_DEMO_ORDER_PREPARED',entity:'NOVA_ACTIVITY',entityId:input.conversationId||null,metadata:{eventTypes:['DEMO_ORDER_PREPARED'],accountMode:'DEMO',symbol:instrument.symbol,externalAction:false,providerResult:'not-applicable'}}});
+						try{
+							const quote=await resolveExecutionQuote(instrument.symbol,orderIntent.side);
+							const expectedPrice=quote.price;
+							orderDraft={instrumentId:instrument.id,symbol:instrument.symbol,side:orderIntent.side,type:'MARKET',quantity:orderIntent.quantity,expectedPrice,observedAt:quote.updatedAt,estimatedValue:Number((expectedPrice*orderIntent.quantity).toFixed(6)),accountMode:'DEMO'};
+							orderAnswer=`I prepared a DEMO-only market order preview for ${orderIntent.side} ${orderIntent.quantity} ${instrument.symbol} using the fresh ${quote.source} quote. Estimated notional: ${orderDraft.estimatedValue}. The order executes only in Aurevia's internal simulated account after you explicitly confirm.`;
+							await db.auditLog.create({data:{actorId:userId,action:'NOVA_DEMO_ORDER_PREPARED',entity:'NOVA_ACTIVITY',entityId:input.conversationId||null,metadata:{eventTypes:['DEMO_ORDER_PREPARED'],accountMode:'DEMO',symbol:instrument.symbol,marketDataProvider:quote.source,marketQuoteTimestamp:quote.updatedAt,externalAction:false,providerResult:'quote-returned'}}});
+						}catch{
+							orderAnswer=`A fresh external market quote is unavailable for ${instrument.symbol}. No DEMO order preview or order has been created.`;
 						}
 					}
 				}
@@ -255,15 +256,21 @@ export async function POST(request:Request){
 				if(/\bportfolio|positions?|holdings?\b/.test(requested)){
 					const [openPositionCount,positions]=await Promise.all([
 						db.position.count({where:{userId:user.id,accountMode:user.accountMode,status:'OPEN'}}),
-						db.position.findMany({where:{userId:user.id,accountMode:user.accountMode,status:'OPEN'},include:{instrument:{select:{symbol:true,price:true,updatedAt:true}}},orderBy:{openedAt:'desc'},take:5}),
+						db.position.findMany({where:{userId:user.id,accountMode:user.accountMode,status:'OPEN'},include:{instrument:{select:{symbol:true}}},orderBy:{openedAt:'desc'},take:5}),
 					]);
-					const holdings=positions.map(position=>{
-						const mark=new Prisma.Decimal(position.instrument.price);
-						const difference=position.side==='BUY'?mark.minus(position.entryPrice):position.entryPrice.minus(mark);
-						const unrealized=difference.mul(position.quantity);
-						return `${position.side} ${position.quantity.toString()} ${position.instrument.symbol} at entry ${position.entryPrice.toString()}, latest stored DEMO mark ${mark.toString()}, unrealized mark-to-market ${unrealized.toString()} USD (price updated ${position.instrument.updatedAt.toISOString()})`;
-					}).join('; ');
-					answers.push(`${user.accountMode} account has ${openPositionCount} open position${openPositionCount===1?'':'s'}${holdings?`. Latest records: ${holdings}`:'. No open positions are recorded.'} Mark-to-market figures are estimates from stored DEMO prices, not realized profit or external valuations.`);
+					const holdings=(await Promise.all(positions.map(async position=>{
+						try{
+							const closingSide=position.side==='BUY'?'SELL':'BUY';
+							const quote=await resolveExecutionQuote(position.instrument.symbol,closingSide);
+							const mark=new Prisma.Decimal(quote.price);
+							const difference=position.side==='BUY'?mark.minus(position.entryPrice):position.entryPrice.minus(mark);
+							const unrealized=difference.mul(position.quantity);
+							return `${position.side} ${position.quantity.toString()} ${position.instrument.symbol} at entry ${position.entryPrice.toString()}, latest external quote ${mark.toString()} from ${quote.source}, approximate unrealized P&L ${unrealized.toString()} USD`;
+						}catch{
+							return `${position.side} ${position.quantity.toString()} ${position.instrument.symbol} at entry ${position.entryPrice.toString()}; current external quote unavailable, so unrealized P&L cannot be calculated`;
+						}
+					}))).join('; ');
+					answers.push(`${user.accountMode} account has ${openPositionCount} open position${openPositionCount===1?'':'s'}${holdings?`. Latest records: ${holdings}`:'. No open positions are recorded.'} Unrealized P&L is approximate and is not realized until an internal simulated order fills.`);
 					eventTypes.push('PORTFOLIO_SUMMARY_LOOKUP');
 				}
 				if(/\b(orders?|trades?|execution|fill)\b/.test(requested)){

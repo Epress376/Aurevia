@@ -39,7 +39,7 @@ describe('REAL simulated Bitcoin conversion route',()=>{
 		mocks.requireUser.mockResolvedValue({id:'user-1'});
 		mocks.userFindUnique.mockResolvedValue({accountMode:AccountMode.REAL,status:'ACTIVE',role:'USER'});
 		mocks.instrumentFindUnique.mockResolvedValue(instrument());
-		mocks.resolveExecutionQuote.mockResolvedValue({price:100000,updatedAt:quoteTime});
+		mocks.resolveExecutionQuote.mockResolvedValue({price:100000,updatedAt:quoteTime,source:'Twelve Data'});
 		mocks.placeRealOrder.mockResolvedValue({
 			id:'internal-order-1',status:'FILLED',side:'BUY',type:'MARKET',quantity:new Prisma.Decimal('0.0009985'),
 			filledQuantity:new Prisma.Decimal('0.0009985'),averageFillPrice:new Prisma.Decimal('100000'),
@@ -55,10 +55,10 @@ describe('REAL simulated Bitcoin conversion route',()=>{
 		expect(result).toMatchObject({
 			direction:'BUY',sourceAsset:'USD',destinationAsset:'BTC',rateCurrency:'USD/BTC',
 			sourceAmount:'100',fee:'0.15',feeCurrency:'USD',finalAmount:'0.0009985',
-			finalCurrency:'BTC',priceSource:'Aurevia Internal',simulated:true,
+			finalCurrency:'BTC',priceSource:'Twelve Data',simulated:true,
 		});
 		expect(response.headers.get('Cache-Control')).toBe('private, no-store');
-		expect(mocks.resolveExecutionQuote).toHaveBeenCalledWith('BTC/USD');
+		expect(mocks.resolveExecutionQuote).toHaveBeenCalledWith('BTC/USD','BUY');
 	});
 
 	it('submits a confirmed internal wallet-funded buy and never invokes an external provider',async()=>{
@@ -69,7 +69,7 @@ describe('REAL simulated Bitcoin conversion route',()=>{
 		expect(mocks.placeRealOrder).toHaveBeenCalledWith('user-1',{
 			instrumentId:'btc-instrument',side:'BUY',type:'MARKET',quantity:0.0009985,
 			expectedPrice:100_000,observedAt:quoteTime,
-		},idempotencyKey,{requireExpectedPriceMatch:true,validatedQuote:{price:100000,updatedAt:quoteTime}});
+		},idempotencyKey,{requireExpectedPriceMatch:true,validatedQuote:{price:100000,updatedAt:quoteTime,source:'Twelve Data'}});
 		expect(result).toMatchObject({
 			direction:'BUY',sourceAsset:'USD',destinationAsset:'BTC',sourceAmount:'100',
 			fee:'0.15',finalAmount:'0.0009985',executionProvider:'AUREVIA_INTERNAL_SIMULATION',simulated:true,
@@ -87,8 +87,8 @@ describe('REAL simulated Bitcoin conversion route',()=>{
 		const result=await response.json();
 
 		expect(response.status).toBe(201);
-		expect(mocks.resolveExecutionQuote).toHaveBeenCalledWith('BTC/USD');
-		expect(mocks.placeRealOrder).toHaveBeenCalledWith('user-1',expect.objectContaining({side:'SELL',quantity:0.0025}),idempotencyKey,{requireExpectedPriceMatch:true,validatedQuote:{price:100000,updatedAt:quoteTime}});
+		expect(mocks.resolveExecutionQuote).toHaveBeenCalledWith('BTC/USD','SELL');
+		expect(mocks.placeRealOrder).toHaveBeenCalledWith('user-1',expect.objectContaining({side:'SELL',quantity:0.0025}),idempotencyKey,{requireExpectedPriceMatch:true,validatedQuote:{price:100000,updatedAt:quoteTime,source:'Twelve Data'}});
 		expect(result).toMatchObject({sourceAsset:'BTC',sourceAmount:'0.0025',destinationAsset:'USD',fee:'0.38',finalAmount:'249.62'});
 	});
 

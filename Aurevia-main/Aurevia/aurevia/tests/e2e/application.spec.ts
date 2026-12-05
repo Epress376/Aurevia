@@ -2382,16 +2382,17 @@ test('REAL funding remains internal and orders fail closed without market data',
 		if(previousGbpRate)await db.exchangeRate.update({where:{baseCurrency_quoteCurrency:{baseCurrency:'USD',quoteCurrency:'GBP'}},data:{rate:previousGbpRate.rate,source:previousGbpRate.source,observedAt:previousGbpRate.observedAt}});
 		else await db.exchangeRate.deleteMany({where:{baseCurrency:'USD',quoteCurrency:'GBP'}});
 	}
-	const appleInstrument=await db.instrument.findUniqueOrThrow({where:{symbol:'AAPL'}});
+	const unavailableInstrument=await db.instrument.findUniqueOrThrow({where:{symbol:fixture('CRYPTO_INSTRUMENT')}});
 	const initialQuoteResponse=await page.request.get('/api/live-markets?symbols=AAPL');
 	const initialMarket=await initialQuoteResponse.json();
 	expect(initialMarket.quotes?.some((quote:{asset?:{id?:string};source?:string})=>quote.asset?.id==='AAPL'&&quote.source==='Twelve Data')).toBe(false);
 	const isolatedOrder=await page.request.post('/api/orders',{headers:{'Idempotency-Key':randomUUID()},data:{
-		instrumentId:appleInstrument.id,side:'BUY',type:'LIMIT',quantity:1,price:0.01,
-		expectedPrice:Number(appleInstrument.price),observedAt:appleInstrument.updatedAt.toISOString(),
+		instrumentId:unavailableInstrument.id,accountMode:'REAL',side:'BUY',type:'LIMIT',quantity:1,price:0.01,
+		expectedPrice:Number(unavailableInstrument.price),observedAt:unavailableInstrument.updatedAt.toISOString(),
 	}});
-	expect(isolatedOrder.status()).toBe(503);
-	expect((await isolatedOrder.json()).error).toContain('A fresh market quote is unavailable');
+	const isolatedOrderResult=await isolatedOrder.json();
+	expect(isolatedOrder.status(),JSON.stringify(isolatedOrderResult)).toBe(503);
+	expect(isolatedOrderResult.error).toContain('A fresh market quote is unavailable');
 	expect(await page.request.get('/api/orders').then(response=>response.json())).toHaveLength(0);
 
 	const adminContext=await browser.newContext();
@@ -2442,6 +2443,9 @@ test('REAL funding remains internal and orders fail closed without market data',
 	const walletBeforeUnavailableOrder=await page.request.get('/api/wallet').then(response=>response.json());
 	const ordersBeforeUnavailableOrder=await page.request.get('/api/orders').then(response=>response.json());
 	const positionsBeforeUnavailableOrder=await page.request.get('/api/positions').then(response=>response.json());
+	const appleInstrument=await db.instrument.findUniqueOrThrow({
+		where:{symbol:'AAPL'},select:{id:true,price:true,updatedAt:true},
+	});
 	const unavailableOrder=await page.request.post('/api/orders',{headers:{'Idempotency-Key':randomUUID()},data:{
 		instrumentId:appleInstrument.id,side:'BUY',type:'MARKET',quantity:1,
 		expectedPrice:Number(appleInstrument.price),observedAt:appleInstrument.updatedAt.toISOString(),

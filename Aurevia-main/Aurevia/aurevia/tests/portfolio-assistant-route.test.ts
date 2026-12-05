@@ -75,15 +75,15 @@ describe('user-scoped portfolio AI assistant',()=>{
 		expect(JSON.parse((mocks.runAiService.mock.calls[0][1] as Array<{content:string}>)[1].content).portfolioExposure.markSource).toBe('Twelve Data');
 	});
 
-	it('uses and labels internal simulated marks for REAL exposure',async()=>{
+	it('does not value REAL exposure using an internal simulated mark',async()=>{
 		mocks.userFindUnique.mockResolvedValue({accountMode:AccountMode.REAL,status:'ACTIVE'});
 		mocks.getMarketQuote.mockResolvedValue({price:110,updatedAt:new Date().toISOString(),source:'Aurevia Internal',isStale:false});
 		const response=await POST(request({question:'Explain concentration'}));
 		const supplied=JSON.parse((mocks.runAiService.mock.calls[0][1] as Array<{content:string}>)[1].content);
 		expect(response.status).toBe(200);
-		expect(supplied.portfolioExposure.valuedPositionCount).toBe(1);
-		expect(supplied.portfolioExposure.unvaluedOpenPositions).toBe(0);
-		expect(supplied.portfolioExposure.markSource).toBe('Aurevia Internal');
+		expect(supplied.portfolioExposure.valuedPositionCount).toBe(0);
+		expect(supplied.portfolioExposure.unvaluedOpenPositions).toBe(1);
+		expect(supplied.portfolioExposure.markSource).toBe('no current external market marks');
 	});
 
 	it('rejects unauthorized users before reading positions',async()=>{
