@@ -45,7 +45,7 @@ type Overview={
 
 type QuoteError={asset:MarketQuote['asset'];error:string};
 type QuotesResponse={quotes:Array<MarketQuote|QuoteError>;marketDataStatus:string};
-type HistoryResponse={quote:MarketQuote|null;candles:MarketCandle[];timeframe:TimeframeId;interval:string;source:string};
+type HistoryResponse={quote:MarketQuote|null;candles:MarketCandle[];timeframe:TimeframeId;interval:string;source:string;isStale?:boolean;staleReason?:string};
 type MarketCategory='Favorites'|'Forex'|'Crypto'|'Stocks'|'Indices';
 
 const displayUsd=(value:string|null,format:(value:string|number)=>string=formatUsd)=>value===null?'Unavailable':format(value);
@@ -113,8 +113,8 @@ function MarketChartPanel({selectedSymbol,quotes}:{selectedSymbol:string;quotes:
 				const body=await response.json();
 				if(!response.ok)throw new Error(typeof body.error==='string'?body.error:'Market history is unavailable.');
 				const result=body as HistoryResponse;
-				if(!isExternalMarketDataSource(result.source)&&result.source!=='Aurevia Internal'){
-					throw new Error('Market history is unavailable from the provider and internal fallback.');
+				if(!isExternalMarketDataSource(result.source)){
+					throw new Error('External market history is unavailable.');
 				}
 				if(active)setHistory(result);
 			}catch(exception){
@@ -137,9 +137,8 @@ function MarketChartPanel({selectedSymbol,quotes}:{selectedSymbol:string;quotes:
 			<div className="user-market-quote">{quote?<><strong>{formatMarketPrice(quote.price,quote.asset.currency)}</strong><span className={quote.changeKnown===false?'':quote.changePercent>=0?'is-positive':'is-negative'}>{quote.changeKnown===false?'Daily change —':`${quote.changePercent>=0?'+':''}${quote.changePercent.toFixed(2)}%`}</span></>:<span className="user-dashboard-muted">Quote unavailable</span>}</div>
 		</header>
 		<div className="user-chart-toolbar"><Link href={`/markets?symbol=${encodeURIComponent(selectedSymbol)}`} className="user-dashboard-panel-link">Full market view <ExternalLink size={13}/></Link></div>
-		{history?.source==='Aurevia Internal'&&<p className="user-dashboard-footnote" role="status">Provider history is unavailable. These internal candles are simulated reference data, not historical exchange prices.</p>}
-		{history?<LivePriceChart candles={history.candles} quote={quote??undefined} timeframe={timeframe} onTimeframeChange={setTimeframe} interval={history.interval} source={history.source} loading={loading} error={error} allowSimulatedHistory={history.source==='Aurevia Internal'}/>:loading?<div className="user-chart-empty" role="status">Loading market history…</div>:<div className="user-chart-empty" role={error?'alert':'status'}>{error||'No historical market data is available for this range.'}{error&&<button type="button" className="button-secondary mt-3" onClick={()=>setHistoryRetry(value=>value+1)}>Retry history</button>}</div>}
-		<p className="user-dashboard-footnote">Provider-backed history is preferred. Internal fallback candles are clearly marked simulated and are not live market history.</p>
+		{history?<LivePriceChart candles={history.candles} quote={quote??undefined} timeframe={timeframe} onTimeframeChange={setTimeframe} interval={history.interval} source={history.source} historyStale={history.isStale} loading={loading} error={error}/>:loading?<div className="user-chart-empty" role="status">Loading market history…</div>:<div className="user-chart-empty" role={error?'alert':'status'}>{error||'No historical market data is available for this range.'}{error&&<button type="button" className="button-secondary mt-3" onClick={()=>setHistoryRetry(value=>value+1)}>Retry history</button>}</div>}
+		<p className="user-dashboard-footnote">Historical candles are provider-sourced. They remain unavailable when an external provider cannot supply the selected symbol and timeframe.</p>
 	</section>;
 }
 
@@ -234,7 +233,7 @@ export default function UserDashboardExperience(){
 				if(!response.ok)throw new Error('Market quotes are temporarily unavailable.');
 				if(active){
 					setQuotes(new Map(result.quotes.map(item=>[item.asset.id,item])));
-					setQuoteStatus(result.marketDataStatus==='LIVE'?'Current market prices':result.marketDataStatus==='PARTIAL'?'Some prices may be stale':result.marketDataStatus==='INTERNAL'?'Indicative prices':'Market prices unavailable');
+					setQuoteStatus(result.marketDataStatus==='AVAILABLE'?'External market prices':result.marketDataStatus==='PARTIAL'?'Some external prices are unavailable':result.marketDataStatus==='STALE'?'External market prices are stale':'Market prices unavailable');
 				}
 			}catch{if(active)setQuoteStatus('Market prices unavailable')}
 		};

@@ -17,17 +17,17 @@ export async function GET(request:Request){
   const config=getServerConfiguration();
   const providers=getAdditionalMarketProviderKeys(config.marketData);
   const quotes=await Promise.all(assets.map(async asset=>{
-    try{return await getMarketQuoteWithFallback(asset,providers)}
-    catch(error){return {asset,error:error instanceof MarketDataError?error.message:'Live quote unavailable.'}}
+    try{
+      const quote=await getMarketQuoteWithFallback(asset,providers);
+      return isExternalMarketDataSource(quote.source)?quote:{asset,error:'External market quote unavailable.'};
+    }catch(error){return {asset,error:error instanceof MarketDataError?error.message:'External market quote unavailable.'}}
   }));
   const sources=[...new Set(quotes.flatMap(quote=>'source'in quote?[quote.source]:[]))];
   const providerQuoteCount=quotes.filter(quote=>'source'in quote&&isExternalMarketDataSource(quote.source)&&quote.isStale===false).length;
   const availableQuoteCount=quotes.filter(quote=>'source'in quote).length;
-  const internalQuoteCount=quotes.filter(quote=>'source'in quote&&quote.source==='Aurevia Internal').length;
   const source=sources.length===1?sources[0]:sources.length?`Mixed providers: ${sources.join(', ')}`:'Unavailable';
-  const marketDataStatus=providerQuoteCount===assets.length?'LIVE'
+  const marketDataStatus=providerQuoteCount===assets.length?'AVAILABLE'
     :providerQuoteCount>0?'PARTIAL'
-      :availableQuoteCount===assets.length&&internalQuoteCount===assets.length?'INTERNAL'
-        :availableQuoteCount>0?'PARTIAL':'UNAVAILABLE';
+      :availableQuoteCount>0?'STALE':'UNAVAILABLE';
   return NextResponse.json({quotes,source,marketDataStatus}, {headers:{'Cache-Control':'public, s-maxage=5, stale-while-revalidate=10'}});
 }

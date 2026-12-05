@@ -3,9 +3,9 @@
 import {FormEvent,useCallback,useEffect,useMemo,useState} from 'react';
 import {ArrowDownRight,ArrowUpRight,LoaderCircle,RefreshCw,TrendingUp} from 'lucide-react';
 import {formatUsd} from '@/lib/currency-format';
-import {MARKET_UI_REFRESH_INTERVAL_MS} from '@/lib/live-market';
+import {isExternalMarketDataSource,MARKET_UI_REFRESH_INTERVAL_MS,type MarketQuote} from '@/lib/live-market';
 
-type CryptoInstrument={id:string;symbol:string;name:string;baseAsset:string;quoteAsset:string;price:number|string;takerFee:number|string;updatedAt:string;lastUpdatedAt?:string};
+type CryptoInstrument={id:string;symbol:string;name:string;baseAsset:string;quoteAsset:string;price:number|string;takerFee:number|string;updatedAt:string;lastUpdatedAt?:string;liveQuote:MarketQuote};
 type CryptoPosition={side:string;quantity:number|string;instrument:{id:string}};
 const cryptoBases=new Set(['AUR','BTC','ETH']);
 const priceFormat=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:8});
@@ -23,11 +23,23 @@ export default function DashboardCryptoTrade({accountMode,cash,onTradeComplete}:
 
  const load=useCallback(async()=>{
   try{
-   const [marketResponse,positionResponse]=await Promise.all([fetch('/api/market',{cache:'no-store'}),fetch('/api/positions',{cache:'no-store'})]);
-   const [marketResult,positionResult]=await Promise.all([marketResponse.json(),positionResponse.json()]);
+   const [marketResponse,positionResponse,quoteResponse]=await Promise.all([
+    fetch('/api/market',{cache:'no-store'}),
+    fetch('/api/positions',{cache:'no-store'}),
+    fetch('/api/live-markets?symbols=BTC,ETH',{cache:'no-store'}),
+   ]);
+   const [marketResult,positionResult,quoteResult]=await Promise.all([marketResponse.json(),positionResponse.json(),quoteResponse.json()]);
    if(!marketResponse.ok)throw new Error(marketResult.error||'DEMO crypto prices are unavailable.');
    if(!positionResponse.ok)throw new Error(positionResult.error||`${accountMode} positions are unavailable.`);
-   const nextInstruments=(marketResult as CryptoInstrument[]).filter(item=>cryptoBases.has(item.baseAsset)&&item.quoteAsset==='USD');
+   const externalQuotes=(quoteResult.quotes as MarketQuote[]|undefined)?.filter(quote=>{
+    const age=Date.now()-Date.parse(quote.updatedAt);
+    return isExternalMarketDataSource(quote.source)&&!quote.isStale&&age>=-5_000&&age<=30_000&&Number.isFinite(quote.price)&&quote.price>0;
+   })??[];
+   const nextInstruments=(marketResult as Omit<CryptoInstrument,'liveQuote'>[]).flatMap(item=>{
+    if(!cryptoBases.has(item.baseAsset)||item.quoteAsset!=='USD')return [];
+    const liveQuote=externalQuotes.find(quote=>quote.asset.id===item.baseAsset);
+    return liveQuote?[{...item,price:liveQuote.price,updatedAt:liveQuote.updatedAt,lastUpdatedAt:liveQuote.updatedAt,liveQuote}]:[];
+   });
    setInstruments(nextInstruments);
    setSelectedId(current=>nextInstruments.some(item=>item.id===current)?current:nextInstruments[0]?.id||'');
    setPositions(positionResult as CryptoPosition[]);
@@ -43,8 +55,11 @@ export default function DashboardCryptoTrade({accountMode,cash,onTradeComplete}:
  },[load]);
 
  const selected=instruments.find(item=>item.id===selectedId);
+ const selectedPrice=selected
+  ?side==='BUY'?(selected.liveQuote.ask??selected.liveQuote.price):(selected.liveQuote.bid??selected.liveQuote.price)
+  :0;
  const amount=Number(quantity);
- const notional=selected&&Number.isFinite(amount)?Number(selected.price)*amount:0;
+ const notional=selected&&Number.isFinite(amount)?selectedPrice*amount:0;
  const fee=notional*Number(selected?.takerFee||0);
  const availableCash=Number(cash||0);
  const heldQuantity=useMemo(()=>positions.filter(position=>position.instrument.id===selectedId&&position.side==='BUY').reduce((total,position)=>total+Number(position.quantity),0),[positions,selectedId]);
@@ -57,8 +72,9 @@ export default function DashboardCryptoTrade({accountMode,cash,onTradeComplete}:
   if(!selected||submitting||invalidQuantity||exceedsCash||exceedsPosition)return;
   setSubmitting(true);setError('');setNotice('');
   try{
-   const observedAt=selected.lastUpdatedAt||selected.updatedAt;
-   const response=await fetch('/api/orders',{method:'POST',headers:{'content-type':'application/json','Idempotency-Key':window.crypto.randomUUID()},body:JSON.stringify({instrumentId:selected.id,side,type:'MARKET',quantity:amount,expectedPrice:Number(selected.price),observedAt})});
+   const age=Date.now()-Date.parse(selected.liveQuote.updatedAt);
+   if(selected.liveQuote.isStale||age < -5_000||age>30_000)throw new Error('A fresh external market quote is required before submitting this simulated order.');
+   const response=await fetch('/api/orders',{method:'POST',headers:{'content-type':'application/json','Idempotency-Key':window.crypto.randomUUID()},body:JSON.stringify({instrumentId:selected.id,side,type:'MARKET',quantity:amount,expectedPrice:selectedPrice,observedAt:selected.liveQuote.updatedAt})});
    const result=await response.json();
    if(!response.ok)throw new Error(result.error||'The DEMO order was rejected.');
    setNotice(`${side==='BUY'?'Bought':'Sold'} ${amount} ${selected.baseAsset} in ${accountMode}. ${String(result.status||'').replaceAll('_',' ')}.`);

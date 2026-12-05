@@ -4,26 +4,21 @@ const mocks=vi.hoisted(()=>({
 	queryRaw:vi.fn(),
 	ledgerAccountCount:vi.fn(),
 	ledgerTransactionFindMany:vi.fn(),
-	instrumentFindFirst:vi.fn(),
 	orderCount:vi.fn(),
 	executionCount:vi.fn(),
 	fundingRequestCount:vi.fn(),
 	investmentRequestCount:vi.fn(),
-	nextPrice:vi.fn(),
 }));
 
 vi.mock('../lib/db',()=>({db:{
 	$queryRaw:mocks.queryRaw,
 	ledgerAccount:{count:mocks.ledgerAccountCount},
 	ledgerTransaction:{findMany:mocks.ledgerTransactionFindMany,count:vi.fn()},
-	instrument:{findFirst:mocks.instrumentFindFirst},
 	order:{count:mocks.orderCount},
 	execution:{count:mocks.executionCount},
 	fundingRequest:{count:mocks.fundingRequestCount},
 	investmentRequest:{count:mocks.investmentRequestCount},
 }}));
-vi.mock('../lib/market',()=>({nextPrice:mocks.nextPrice}));
-
 import {getInternalSimulationHealth} from '../lib/providers/simulation-health';
 
 afterEach(()=>vi.clearAllMocks());
@@ -32,12 +27,10 @@ function configureHealthyChecks(){
 	mocks.queryRaw.mockResolvedValue([{ '?column?':1 }]);
 	mocks.ledgerAccountCount.mockResolvedValue(1);
 	mocks.ledgerTransactionFindMany.mockResolvedValue([]);
-	mocks.instrumentFindFirst.mockResolvedValue({price:'100',updatedAt:new Date()});
 	mocks.orderCount.mockResolvedValue(0);
 	mocks.executionCount.mockResolvedValue(0);
 	mocks.fundingRequestCount.mockResolvedValue(0);
 	mocks.investmentRequestCount.mockResolvedValue(0);
-	mocks.nextPrice.mockReturnValue(100.1);
 }
 
 describe('internal simulation service health',()=>{
@@ -51,13 +44,13 @@ describe('internal simulation service health',()=>{
 		});
 		expect(mocks.queryRaw).toHaveBeenCalledOnce();
 		expect(mocks.ledgerTransactionFindMany).toHaveBeenCalledOnce();
-		expect(mocks.instrumentFindFirst).toHaveBeenCalledOnce();
+		expect(mocks.orderCount).toHaveBeenCalledOnce();
 	});
 
-	it('reports ledger and market failures instead of inferring availability from simulation configuration',async()=>{
+	it('reports ledger and simulated execution-storage failures',async()=>{
 		configureHealthyChecks();
 		mocks.ledgerTransactionFindMany.mockResolvedValue([{entries:[{type:'DEBIT',amount:{toString:()=> '10'}},{type:'CREDIT',amount:{toString:()=> '9'}}]}]);
-		mocks.instrumentFindFirst.mockResolvedValue(null);
+		mocks.orderCount.mockRejectedValue(new Error('order store unavailable'));
 		const health=await getInternalSimulationHealth(true);
 		expect(health.accountLedger).toBe('UNAVAILABLE');
 		expect(health.simulatedTradeExecution).toBe('UNAVAILABLE');

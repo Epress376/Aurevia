@@ -18,6 +18,10 @@ export type ActivityRecord={
   source:'ledger'|'order'|'position'|'investment'|'funding'|'notification'|'audit';
   archivedAt?:string|null;
   hidden?:boolean;
+  hiddenAt?:string|null;
+  visibilityActor?:string|null;
+  visibilityReason?:string|null;
+  visibilityChangedAt?:string|null;
   permanentDeletionAllowed?:boolean;
   protectionReason?:string;
   sourceLabel:string;
@@ -34,6 +38,8 @@ export type ActivityQuery={
   status?:string;
   dateFrom?:Date;
   dateTo?:Date;
+  hiddenDateFrom?:Date;
+  hiddenDateTo?:Date;
   state?:'active'|'archived'|'hidden'|'all';
   offset?:number;
   includeLoginHistory?:boolean;
@@ -145,6 +151,7 @@ export async function getUserActivity(userId:string,accountMode:AccountMode,cate
     const preference=preferenceByKey.get(`${record.source}:${record.id}`);
     record.archivedAt=record.source==='notification'?record.archivedAt||null:preference?.archivedAt?.toISOString()||null;
     record.hidden=Boolean(preference?.hiddenAt);
+    record.hiddenAt=preference?.hiddenAt?.toISOString()||null;
     record.permanentDeletionAllowed=record.source==='notification'&&record.sourceLabel!=='SECURITY'&&record.sourceLabel!=='KYC'&&record.details.isRead===true&&record.details.hasDelivery===false;
     record.protectionReason=record.source==='notification'
       ?record.sourceLabel==='SECURITY'||record.sourceLabel==='KYC'?'Security and verification notifications must be retained.':record.permanentDeletionAllowed?'Read notification with no delivery history may be permanently deleted.':'Unread or delivery-linked notifications are retained.'
@@ -157,10 +164,14 @@ export async function getUserActivity(userId:string,accountMode:AccountMode,cate
     (!query.status||record.status.toLocaleLowerCase().includes(query.status.toLocaleLowerCase()))&&
     (!query.dateFrom||Date.parse(record.timestamp)>=query.dateFrom.getTime())&&
     (!query.dateTo||Date.parse(record.timestamp)<=query.dateTo.getTime())&&
+    (!query.hiddenDateFrom||Boolean(record.hiddenAt&&Date.parse(record.hiddenAt)>=query.hiddenDateFrom.getTime()))&&
+    (!query.hiddenDateTo||Boolean(record.hiddenAt&&Date.parse(record.hiddenAt)<=query.hiddenDateTo.getTime()))&&
     (!searchText||`${record.action} ${record.asset} ${record.status} ${record.sourceLabel} ${record.id}`.toLocaleLowerCase().includes(searchText))&&
     (query.state==='hidden'?record.hidden:query.state==='archived'?Boolean(record.archivedAt):query.state==='all'?true:!record.hidden&&!record.archivedAt),
   );
-  const sorted=filtered.sort((a,b)=>Date.parse(b.timestamp)-Date.parse(a.timestamp)||b.id.localeCompare(a.id));
+  const sorted=filtered.sort((a,b)=>query.state==='hidden'
+    ?Date.parse(b.hiddenAt||b.timestamp)-Date.parse(a.hiddenAt||a.timestamp)||b.id.localeCompare(a.id)
+    :Date.parse(b.timestamp)-Date.parse(a.timestamp)||b.id.localeCompare(a.id));
   const page=sorted.slice(offset,offset+limit).map(record=>({
     ...record,
     action:removeSimulatedLabels(record.action),

@@ -4,12 +4,13 @@ import {Server as IOServer} from 'socket.io';
 import {loadEnvConfig} from '@next/env';
 import {randomBytes} from 'node:crypto';
 import {tickMarkets} from './lib/market';
-import {MARKET_ASSETS} from './lib/live-market';
+import {MARKET_ASSETS,isExternalMarketDataSource} from './lib/live-market';
 import {getMarketQuoteWithFallback,getAdditionalMarketProviderKeys} from './lib/market-data-service';
 import {startTwelveDataPriceStream} from './lib/market-data/twelve-data-stream';
 import {configurationSummary,getServerConfiguration} from './lib/config/env';
 import {logAkedlyReadiness} from './lib/akedly';
 import {settleMaturedSimulatedInvestments} from './lib/demo-investment-settlement';
+import {processOpenOrders} from './lib/orders';
 import {resolveRenderApplicationUrls} from './lib/config/render-urls';
 
 loadEnvConfig(process.cwd());
@@ -126,14 +127,11 @@ async function startServer(){
     try{
       const configuration=getServerConfiguration();
       const providers=getAdditionalMarketProviderKeys(configuration.marketData);
-      if(!providers.twelveDataApiKey&&!providers.finnhubApiKey&&!providers.alphaVantageApiKey&&!providers.fmpApiKey){
-        return;
-      }
       let unavailableCount=0;
       const updates=await Promise.all(MARKET_ASSETS.map(async asset=>{
         try{
           const quote=await getMarketQuoteWithFallback(asset,providers);
-          if(quote.isStale)return null;
+          if(!isExternalMarketDataSource(quote.source)||quote.isStale)return null;
           return {
             symbol:asset.id,
             price:quote.price,
@@ -151,6 +149,7 @@ async function startServer(){
       }));
       const available=updates.filter((update):update is NonNullable<typeof update>=>update!==null);
       if(available.length)io.emit('market:update',available);
+      if(available.length)await processOpenOrders();
       if(unavailableCount)console.warn(`Live market update unavailable for ${unavailableCount} asset(s).`);
     }catch(error){
       console.error(`Live market update failed (${safeErrorCode(error)}).`);

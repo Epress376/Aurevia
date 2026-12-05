@@ -13,6 +13,7 @@ const mocks=vi.hoisted(()=>({
 	lockCurrencies:vi.fn(),
 	reservations:vi.fn(),
 	notification:vi.fn(),
+	marketQuote:vi.fn(),
 }));
 
 vi.mock('@/lib/db',()=>({db:{
@@ -26,8 +27,13 @@ vi.mock('@/lib/real-wallet-reservations',async importOriginal=>{
 	return {...original,getRealWalletReservations:mocks.reservations,lockRealWalletCurrencies:mocks.lockCurrencies};
 });
 vi.mock('@/lib/notifications',()=>({createNotification:mocks.notification}));
+vi.mock('@/lib/market-data-service',()=>({
+	getAdditionalMarketProviderKeys:vi.fn(()=>({})),
+	getMarketQuoteWithFallback:mocks.marketQuote,
+}));
 
 import {placeRealOrder,resolveExecutionQuote} from '@/lib/orders';
+import {getMarketAsset} from '@/lib/live-market';
 
 const Decimal=Prisma.Decimal;
 const instrument=(overrides:Record<string,unknown>={})=>({
@@ -37,6 +43,11 @@ const instrument=(overrides:Record<string,unknown>={})=>({
 const input=(overrides:Record<string,unknown>={})=>({
 	instrumentId:'instrument-1',side:OrderSide.BUY,type:OrderType.LIMIT,quantity:2,
 	price:90,expectedPrice:100,observedAt:new Date(Date.now()-1_000).toISOString(),...overrides,
+});
+const providerQuote=(overrides:Record<string,unknown>={})=>({
+	asset:getMarketAsset('BTC')!,price:100,bid:null,ask:null,change:0,changePercent:0,
+	previousClose:null,open:null,volume:null,dayLow:null,dayHigh:null,fiftyTwoWeekLow:null,fiftyTwoWeekHigh:null,
+	updatedAt:new Date().toISOString(),isStale:false,sparkline:[],source:'Twelve Data',...overrides,
 });
 
 describe('REAL internal wallet-funded order placement',()=>{
@@ -57,6 +68,7 @@ describe('REAL internal wallet-funded order placement',()=>{
 		mocks.balance.mockImplementation(async(_tx:unknown,accountId:string)=>walletByCurrency[accountId.split(':').at(-1)||'']||new Decimal(0));
 		mocks.lockCurrencies.mockResolvedValue(undefined);
 		mocks.reservations.mockResolvedValue({buy:new Decimal(0),sell:new Decimal(0),withdrawals:new Decimal(0),unboundedBuyReservation:false});
+		mocks.marketQuote.mockResolvedValue(providerQuote());
 		mocks.auditLog.mockResolvedValue({});
 		mocks.notification.mockResolvedValue(undefined);
 		mocks.createOrder.mockImplementation(async({data}:{data:Record<string,unknown>})=>({
@@ -78,7 +90,7 @@ describe('REAL internal wallet-funded order placement',()=>{
 
 		expect(order).toMatchObject({id:'order-1',status:OrderStatus.OPEN,settlementCurrency:'USD'});
 		expect(mocks.auditLog).toHaveBeenCalledWith(expect.objectContaining({
-			data:expect.objectContaining({metadata:expect.objectContaining({internalExchangePrice:100})}),
+			data:expect.objectContaining({metadata:expect.objectContaining({executionProvider:'AUREVIA_INTERNAL',marketDataProvider:'Twelve Data',marketQuotePrice:100})}),
 		}));
 		expect(mocks.createOrder).toHaveBeenCalledWith(expect.objectContaining({data:expect.objectContaining({
 			settlementCurrency:'USD',providerReservedAmount:new Decimal('181.8'),
@@ -105,7 +117,7 @@ describe('REAL internal wallet-funded order placement',()=>{
 		expect(mocks.createOrder).toHaveBeenCalledTimes(1);
 	});
 
-	it('uses the internal exchange mark for an internal simulated sell order',async()=>{
+	it('uses the external quote for an internal simulated sell order',async()=>{
 		await placeRealOrder('user-1',input({
 			side:OrderSide.SELL,
 			quantity:1,
@@ -114,12 +126,13 @@ describe('REAL internal wallet-funded order placement',()=>{
 		}),'executable-bid-order-001',{requireExpectedPriceMatch:true});
 
 		expect(mocks.auditLog).toHaveBeenCalledWith(expect.objectContaining({
-			data:expect.objectContaining({metadata:expect.objectContaining({internalExchangePrice:100})}),
+			data:expect.objectContaining({metadata:expect.objectContaining({executionProvider:'AUREVIA_INTERNAL',marketDataProvider:'Twelve Data',marketQuotePrice:100})}),
 		}));
 	});
 
 	it('requires the instrument settlement currency instead of silently using USD funds',async()=>{
 		selectedInstrument=instrument({quoteAsset:'EUR',price:new Decimal(50)});
+		mocks.marketQuote.mockResolvedValue(providerQuote({price:50}));
 		walletByCurrency={USD:new Decimal(100_000),EUR:new Decimal(100),BTC:new Decimal(1)};
 		const order=await placeRealOrder('user-1',input({expectedPrice:50,price:40,observedAt:selectedInstrument.updatedAt.toISOString()}),'eur-order-key-001');
 
@@ -132,6 +145,7 @@ describe('REAL internal wallet-funded order placement',()=>{
 
 	it('rejects insufficient settlement funds even when another currency has a large balance',async()=>{
 		selectedInstrument=instrument({quoteAsset:'EUR',price:new Decimal(50)});
+		mocks.marketQuote.mockResolvedValue(providerQuote({price:50}));
 		walletByCurrency={USD:new Decimal(100_000),EUR:new Decimal(10),BTC:new Decimal(1)};
 
 		await expect(placeRealOrder('user-1',input({expectedPrice:50,price:40,observedAt:selectedInstrument.updatedAt.toISOString()}),'poor-eur-order-001'))
@@ -158,30 +172,44 @@ describe('REAL internal wallet-funded order placement',()=>{
 		expect(mocks.createOrder).not.toHaveBeenCalled();
 	});
 
-	it('enforces the server-observed internal simulated price',async()=>{
-		selectedInstrument=instrument({price:new Decimal(101)});
+	it('rejects an order whose captured price differs from the external provider quote',async()=>{
+		mocks.marketQuote.mockResolvedValue(providerQuote({price:101}));
 
 		await expect(placeRealOrder('user-1',input(),'stale-price-order-001',{requireExpectedPriceMatch:true}))
 			.rejects.toThrow('STALE_MARKET_QUOTE');
 		expect(mocks.createOrder).not.toHaveBeenCalled();
 	});
 
-	it('uses the fresh internal exchange mark for both buy and sell execution without external quotes',async()=>{
-		const updatedAt=selectedInstrument.updatedAt.toISOString();
+	it('uses a fresh external provider quote for internal simulated execution',async()=>{
+		mocks.marketQuote.mockResolvedValueOnce(providerQuote());
+		const external=await resolveExecutionQuote('BTC/USD');
 
-		await expect(resolveExecutionQuote('BTC/USD')).resolves.toEqual({price:100,updatedAt});
-		await placeRealOrder('user-1',input({expectedPrice:100,observedAt:updatedAt}),'internal-exchange-order-001',{requireExpectedPriceMatch:true});
+		expect(external).toMatchObject({price:100,source:'Twelve Data'});
+		mocks.marketQuote.mockResolvedValueOnce(providerQuote({updatedAt:external.updatedAt}));
+		await placeRealOrder('user-1',input({expectedPrice:100,observedAt:external.updatedAt}),'external-quote-order-001',{requireExpectedPriceMatch:true});
 
 		expect(mocks.createOrder).toHaveBeenCalledOnce();
 	});
 
-	it('rejects stale internal exchange marks',async()=>{
-		selectedInstrument=instrument({updatedAt:new Date(Date.now()-31_000)});
+	it('rejects stale external provider quotes',async()=>{
+		mocks.marketQuote.mockResolvedValue(providerQuote({updatedAt:new Date(Date.now()-31_000).toISOString()}));
 		await expect(resolveExecutionQuote('BTC/USD')).rejects.toThrow('STALE_MARKET_QUOTE');
 	});
 
-	it('rejects an unavailable internal exchange instrument',async()=>{
-		selectedInstrument=instrument({enabled:false});
+	it('rejects internal simulated prices as order execution quotes',async()=>{
+		mocks.marketQuote.mockResolvedValue(providerQuote({source:'Aurevia Internal'}));
+		await expect(resolveExecutionQuote('BTC/USD')).rejects.toThrow('MARKET_QUOTE_UNAVAILABLE');
+	});
+
+	it('uses the provider bid or ask for the corresponding simulated order side',async()=>{
+		mocks.marketQuote.mockResolvedValue(providerQuote({price:100,bid:99,ask:101}));
+		await expect(resolveExecutionQuote('BTC/USD',OrderSide.BUY)).resolves.toMatchObject({price:101,source:'Twelve Data'});
+		mocks.marketQuote.mockResolvedValue(providerQuote({price:100,bid:99,ask:101}));
+		await expect(resolveExecutionQuote('BTC/USD',OrderSide.SELL)).resolves.toMatchObject({price:99,source:'Twelve Data'});
+	});
+
+	it('rejects an unavailable external provider quote',async()=>{
+		mocks.marketQuote.mockResolvedValue(null);
 		await expect(resolveExecutionQuote('BTC/USD')).rejects.toThrow('MARKET_QUOTE_UNAVAILABLE');
 	});
 

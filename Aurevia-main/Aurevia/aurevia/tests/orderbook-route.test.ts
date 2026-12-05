@@ -85,19 +85,14 @@ describe('mode-scoped order book route',()=>{
 		expect(result).toMatchObject({kind:'TOP_OF_BOOK',bid:99.5,ask:100.5,last:null,source:'Binance'});
 	});
 
-	it('does not invent REAL best bid/ask when only an internal reference price is available',async()=>{
+	it('rejects internal reference marks instead of displaying them as market data',async()=>{
 		mocks.marketQuote.mockResolvedValue(providerQuote({source:'Aurevia Internal'}));
 
 		const response=await GET(request());
 		const result=await response.json();
 
-		expect(response.status).toBe(200);
-		expect(result).toMatchObject({
-			kind:'TOP_OF_BOOK',symbol:'AAPL',last:null,bid:null,ask:null,source:null,
-			error:expect.stringContaining('No synthetic'),
-		});
-		expect(result).not.toHaveProperty('bids');
-		expect(result).not.toHaveProperty('asks');
+		expect(response.status).toBe(503);
+		expect(result).toMatchObject({error:'A fresh market quote is unavailable.'});
 	});
 
 	it('explains when a live quote provider does not supply bid and ask',async()=>{
@@ -122,16 +117,16 @@ describe('mode-scoped order book route',()=>{
 		expect(result).toMatchObject({error:'Market quotes are temporarily unavailable.'});
 	});
 
-	it('keeps the simulated book scoped to DEMO mode',async()=>{
+	it('uses the same external provider order book in DEMO mode',async()=>{
 		mocks.userFindUnique.mockResolvedValue({accountMode:'DEMO',status:'ACTIVE'});
 
 		const response=await GET(request());
 		const result=await response.json();
 
 		expect(response.status).toBe(200);
-		expect(result).toMatchObject({kind:'SIMULATED_BOOK',symbol:'AAPL'});
-		expect(result.bids).toHaveLength(8);
-		expect(result.asks).toHaveLength(8);
-		expect(mocks.marketQuote).not.toHaveBeenCalled();
+		expect(result).toMatchObject({kind:'TOP_OF_BOOK',symbol:'AAPL',source:'Twelve Data'});
+		expect(result).not.toHaveProperty('bids');
+		expect(result).not.toHaveProperty('asks');
+		expect(mocks.marketQuote).toHaveBeenCalledOnce();
 	});
 });

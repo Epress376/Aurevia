@@ -20,7 +20,7 @@ beforeEach(()=>{
 	mocks.getProviders.mockReturnValue({});
 	mocks.getQuote.mockImplementation(async asset=>({
 		asset,price:200,change:1,changePercent:0.5,updatedAt:new Date().toISOString(),
-		source:'Aurevia Internal',isStale:false,
+		source:'Twelve Data',isStale:false,
 	}));
 });
 
@@ -30,7 +30,7 @@ describe('live-market quotes route',()=>{
 		const result=await response.json();
 
 		expect(response.status).toBe(200);
-		expect(result).toMatchObject({source:'Aurevia Internal',marketDataStatus:'INTERNAL'});
+		expect(result).toMatchObject({source:'Twelve Data',marketDataStatus:'AVAILABLE'});
 		expect(result.quotes.map((quote:{asset:{id:string}})=>quote.asset.id)).toEqual(['BTC','EURUSD']);
 		expect(mocks.getQuote).toHaveBeenCalledTimes(2);
 	});
@@ -42,5 +42,19 @@ describe('live-market quotes route',()=>{
 			quotes:[],source:'Unavailable',marketDataStatus:'UNAVAILABLE',
 		});
 		expect(mocks.getQuote).not.toHaveBeenCalled();
+	});
+
+	it('does not expose internal simulated marks as market quotes',async()=>{
+		mocks.getQuote.mockImplementation(async asset=>({
+			asset,price:200,change:1,changePercent:0.5,updatedAt:new Date().toISOString(),
+			source:'Aurevia Internal',isStale:false,
+		}));
+
+		const response=await GET(new Request('https://aurevia.test/api/live-markets?symbols=AAPL'));
+		const result=await response.json();
+
+		expect(result).toMatchObject({source:'Unavailable',marketDataStatus:'UNAVAILABLE'});
+		expect(result.quotes[0]).not.toHaveProperty('price');
+		expect(result.quotes[0]).toHaveProperty('error');
 	});
 });

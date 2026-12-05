@@ -22,7 +22,10 @@ export async function GET(request:Request){
     const parseDate=(value:string|null)=>value?new Date(value):undefined;
     const dateFrom=parseDate(params.get('dateFrom'));
     const dateTo=parseDate(params.get('dateTo'));
-    if((dateFrom&&Number.isNaN(dateFrom.getTime()))||(dateTo&&Number.isNaN(dateTo.getTime()))||(dateFrom&&dateTo&&dateFrom>dateTo))return NextResponse.json({error:'Invalid activity date range.'},{status:400});
+    const hiddenDateFrom=parseDate(params.get('hiddenFrom'));
+    const hiddenDateTo=parseDate(params.get('hiddenTo'));
+    if([dateFrom,dateTo,hiddenDateFrom,hiddenDateTo].some(date=>date&&Number.isNaN(date.getTime()))||
+      (dateFrom&&dateTo&&dateFrom>dateTo)||(hiddenDateFrom&&hiddenDateTo&&hiddenDateFrom>hiddenDateTo))return NextResponse.json({error:'Invalid activity date range.'},{status:400});
     if(!isActivityCategory(category))return NextResponse.json({error:'Unsupported activity category.'},{status:400});
     const mode:AccountMode=activeUser.accountMode;
     const result=await getUserActivity(user.id,mode,category,limit,{
@@ -30,6 +33,8 @@ export async function GET(request:Request){
       status:(params.get('status')||'').slice(0,40),
       dateFrom,
       dateTo,
+      hiddenDateFrom,
+      hiddenDateTo,
       state:state as 'active'|'archived'|'hidden'|'all',
       offset,
     });

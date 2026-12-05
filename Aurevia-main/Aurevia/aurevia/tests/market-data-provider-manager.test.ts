@@ -101,7 +101,7 @@ describe('market-data provider selection and readiness',()=>{
 		}
 	});
 
-	it('reuses chart history across normal chart refreshes to avoid redundant provider calls',async()=>{
+	it('reuses daily chart history across normal refreshes to avoid redundant provider calls',async()=>{
 		const key='history-cache-secret-unique';
 		const pastDate=new Date(Date.now()-60_000).toISOString().replace('T',' ').slice(0,19);
 		const fetcher=vi.fn().mockResolvedValue(new Response(JSON.stringify({values:[
@@ -112,15 +112,58 @@ describe('market-data provider selection and readiness',()=>{
 		const providers={twelveDataApiKey:key,twelveDataBaseUrl:'https://api.twelvedata.com',productionLicenseConfirmed:true};
 		try{
 			vi.useFakeTimers();
-			const first=await getConfiguredMarketHistory(asset,'1m',providers);
+			const first=await getConfiguredMarketHistory(asset,'1d',providers);
 			vi.advanceTimersByTime(90_000);
-			const refreshed=await getConfiguredMarketHistory(asset,'1m',providers);
+			const refreshed=await getConfiguredMarketHistory(asset,'1d',providers);
 			expect(first?.candles).toHaveLength(1);
 			expect(refreshed?.candles).toEqual(first?.candles);
 			expect(fetcher).toHaveBeenCalledOnce();
 		}finally{
 			vi.useRealTimers();
 		}
+	});
+
+	it('refreshes one-minute history shortly after its candle interval rolls over',async()=>{
+		const key='one-minute-history-refresh-key';
+		const pastDate=new Date(Date.now()-60_000).toISOString().replace('T',' ').slice(0,19);
+		const fetcher=vi.fn().mockResolvedValue(new Response(JSON.stringify({values:[
+			{datetime:pastDate,open:'190',high:'192',low:'189',close:'191',volume:'100'},
+		]}),{status:200}));
+		vi.stubGlobal('fetch',fetcher);
+		const providers={twelveDataApiKey:key,twelveDataBaseUrl:'https://api.twelvedata.com',productionLicenseConfirmed:true};
+		try{
+			vi.useFakeTimers();
+			await getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1m',providers);
+			await getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1m',providers);
+			expect(fetcher).toHaveBeenCalledOnce();
+
+			vi.setSystemTime(Date.now()+16_000);
+			await getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1m',providers);
+
+			expect(fetcher).toHaveBeenCalledTimes(2);
+		}finally{
+			vi.useRealTimers();
+		}
+	});
+
+	it('deduplicates concurrent historical candle requests',async()=>{
+		const key='concurrent-history-request-key';
+		const pastDate=new Date(Date.now()-60_000).toISOString().replace('T',' ').slice(0,19);
+		let resolveFetch!:(response:Response)=>void;
+		const fetcher=vi.fn(()=>new Promise<Response>(resolve=>{resolveFetch=resolve}));
+		vi.stubGlobal('fetch',fetcher);
+		const providers={twelveDataApiKey:key,twelveDataBaseUrl:'https://api.twelvedata.com',productionLicenseConfirmed:true};
+
+		const first=getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1m',providers);
+		const second=getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1m',providers);
+		expect(fetcher).toHaveBeenCalledOnce();
+		resolveFetch(new Response(JSON.stringify({values:[
+			{datetime:pastDate,open:'190',high:'192',low:'189',close:'191',volume:'100'},
+		]}),{status:200}));
+
+		const histories=await Promise.all([first,second]);
+		expect(histories[0]?.candles).toEqual(histories[1]?.candles);
+		expect(fetcher).toHaveBeenCalledOnce();
 	});
 
 	it('builds requested three-minute candles from provider one-minute OHLCV without losing volume',async()=>{
@@ -143,6 +186,38 @@ describe('market-data provider selection and readiness',()=>{
 			}],
 		});
 		expect(String(fetcher.mock.calls[0][0])).toContain('interval=1min');
+	});
+
+	it('uses Binance OHLCV candles for supported crypto history and records exchange provenance',async()=>{
+		const openTime=Date.now()-60_000;
+		const fetcher=vi.fn().mockResolvedValue(new Response(JSON.stringify([
+			[openTime,'67000','67100','66900','67050','12.5',openTime+59_999,'837500','100','6','402000','0'],
+		]),{status:200}));
+		vi.stubGlobal('fetch',fetcher);
+		const asset=getMarketAsset('BTC')!;
+		const result=await getConfiguredMarketHistory({...asset,ticker:'BTC-USDT',currency:'USDT'},'1m',{
+			twelveDataApiKey:'',twelveDataBaseUrl:'https://api.twelvedata.com',
+			binanceApiKey:'binance-history-test-key',productionLicenseConfirmed:false,
+		});
+
+		expect(result).toMatchObject({
+			source:'Binance',exchange:'BINANCE',isStale:false,
+			candles:[{open:67_000,high:67_100,low:66_900,close:67_050,volume:12.5}],
+		});
+		expect(String(fetcher.mock.calls[0][0])).toContain('symbol=BTCUSDT');
+		expect(fetcher.mock.calls[0][1]?.headers).toMatchObject({'X-MBX-APIKEY':'binance-history-test-key'});
+		expect(JSON.stringify(result)).not.toContain('binance-history-test-key');
+	});
+
+	it('does not use Binance USDT candles as BTC/USD history',async()=>{
+		const fetcher=vi.fn();
+		vi.stubGlobal('fetch',fetcher);
+
+		await expect(getConfiguredMarketHistory(getMarketAsset('BTC')!,'1m',{
+			twelveDataApiKey:'',twelveDataBaseUrl:'https://api.twelvedata.com',
+			binanceApiKey:'binance-history-test-key',productionLicenseConfirmed:false,
+		})).resolves.toBeNull();
+		expect(fetcher).not.toHaveBeenCalled();
 	});
 
 	it('prioritizes chart history ahead of market quote requests',async()=>{
@@ -257,7 +332,7 @@ describe('market-data provider selection and readiness',()=>{
 		}
 	});
 
-	it('retries the primary timeout once before trying at most one fallback',async()=>{
+	it('retries timed-out providers and continues through every eligible configured quote source',async()=>{
 		const fetcher=vi.fn().mockRejectedValue(new DOMException('request timed out','TimeoutError'));
 		vi.stubGlobal('fetch',fetcher);
 		const quote=await getConfiguredMarketQuote(getMarketAsset('AAPL')!,{
@@ -267,7 +342,7 @@ describe('market-data provider selection and readiness',()=>{
 		});
 
 		expect(quote).toBeNull();
-		expect(fetcher).toHaveBeenCalledTimes(4);
+		expect(fetcher).toHaveBeenCalledTimes(8);
 	});
 
 	it('requires the production license confirmation before provider requests',async()=>{
@@ -324,14 +399,42 @@ describe('market-data provider selection and readiness',()=>{
 		expect(JSON.stringify(quote)).not.toContain(key);
 	});
 
-	it('uses FMP for index quotes and history that Twelve Data does not support',async()=>{
+	it('records material disagreement when failover switches providers',async()=>{
+		const fetcher=vi.fn(async(input:RequestInfo|URL)=>{
+			if(String(input).includes('api.twelvedata.com')){
+				return new Response(JSON.stringify(fetcher.mock.calls.length===1?{
+					close:'100',previous_close:'99',change:'1',percent_change:'1.01',timestamp:Math.floor(Date.now()/1000),
+				}:{}),{status:fetcher.mock.calls.length===1?200:401});
+			}
+			return new Response(JSON.stringify({
+				c:103,d:4,dp:4,pc:99,o:100,h:104,l:100,t:Math.floor(Date.now()/1000),
+			}),{status:200});
+		});
+		vi.stubGlobal('fetch',fetcher);
+		const warning=vi.spyOn(console,'warn').mockImplementation(()=>{});
+		try{
+			vi.useFakeTimers();
+			const providers={
+				twelveDataApiKey:'quote-discrepancy-twelve-key',
+				twelveDataBaseUrl:'https://api.twelvedata.com',
+				finnhubApiKey:'quote-discrepancy-finnhub-key',
+				productionLicenseConfirmed:false,
+			};
+			await expect(getConfiguredMarketQuote(getMarketAsset('AAPL')!,providers)).resolves.toMatchObject({price:100,source:'Twelve Data'});
+			vi.setSystemTime(Date.now()+31_000);
+			await expect(getConfiguredMarketQuote(getMarketAsset('AAPL')!,providers)).resolves.toMatchObject({price:103,source:'Finnhub'});
+			expect(warning.mock.calls.some(call=>call[0]==='[market-data] Material provider quote discrepancy.')).toBe(true);
+		}finally{
+			vi.useRealTimers();
+			warning.mockRestore();
+		}
+	});
+
+	it('uses FMP quotes and does not treat an unsupported FMP history response as candles',async()=>{
 		const fetcher=vi.fn()
 			.mockResolvedValueOnce(new Response(JSON.stringify([{
 				symbol:'^GSPC',price:6000,change:10,changePercentage:0.17,previousClose:5990,
 				open:5992,dayHigh:6001,dayLow:5990,volume:1000,timestamp:Math.floor(Date.now()/1000),
-			}]),{status:200}))
-			.mockResolvedValueOnce(new Response(JSON.stringify([{
-				date:new Date(Date.now()-60_000).toISOString(),open:5990,high:6001,low:5989,close:6000,volume:1000,
 			}]),{status:200}));
 		vi.stubGlobal('fetch',fetcher);
 		const providers={
@@ -342,10 +445,106 @@ describe('market-data provider selection and readiness',()=>{
 		await expect(getConfiguredMarketQuote(getMarketAsset('SPX')!,providers)).resolves.toMatchObject({
 			price:6000,source:'Financial Modeling Prep',
 		});
-		await expect(getConfiguredMarketHistory(getMarketAsset('SPX')!,'1d',providers)).resolves.toMatchObject({
-			source:'Financial Modeling Prep',candles:[expect.objectContaining({close:6000})],
+		await expect(getConfiguredMarketHistory(getMarketAsset('SPX')!,'1d',providers)).resolves.toBeNull();
+		expect(fetcher).toHaveBeenCalledTimes(3);
+	});
+
+	it('uses Finnhub historical candles after Twelve Data fails without combining their rows',async()=>{
+		const pastDate=new Date(Date.now()-60_000).toISOString().replace('T',' ').slice(0,19);
+		const fetcher=vi.fn(async(input:RequestInfo|URL)=>{
+			if(String(input).includes('api.twelvedata.com'))return new Response('unauthorized',{status:401});
+			return new Response(JSON.stringify({
+				s:'ok',t:[Math.floor(Date.parse(pastDate)/1000)],o:[190],h:[192],l:[189],c:[191],v:[100],
+			}),{status:200});
 		});
+		vi.stubGlobal('fetch',fetcher);
+		const warning=vi.spyOn(console,'warn').mockImplementation(()=>{});
+		try{
+			await expect(getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1d',{
+				twelveDataApiKey:'twelve-history-primary-key',
+				twelveDataBaseUrl:'https://api.twelvedata.com',
+				finnhubApiKey:'finnhub-history-secondary-key',
+				productionLicenseConfirmed:false,
+			})).resolves.toMatchObject({
+				source:'Finnhub',exchange:'PROVIDER_DEFAULT',isStale:false,
+				candles:[{open:190,high:192,low:189,close:191,volume:100}],
+			});
+			expect(fetcher).toHaveBeenCalledTimes(2);
+			expect(String(fetcher.mock.calls[0][0])).toContain('api.twelvedata.com/time_series');
+		}finally{
+			warning.mockRestore();
+		}
+	});
+
+	it('rejects invalid primary candles and fails over to a valid configured provider',async()=>{
+		const pastDate=new Date(Date.now()-60_000).toISOString().replace('T',' ').slice(0,19);
+		const fetcher=vi.fn(async(input:RequestInfo|URL)=>{
+			if(String(input).includes('api.twelvedata.com')){
+				return new Response(JSON.stringify({values:[
+					{datetime:pastDate,open:'190',high:'189',low:'188',close:'191',volume:'100'},
+				]}),{status:200});
+			}
+			return new Response(JSON.stringify({
+				s:'ok',t:[Math.floor(Date.parse(pastDate)/1000)],o:[190],h:[192],l:[189],c:[191],v:[100],
+			}),{status:200});
+		});
+		vi.stubGlobal('fetch',fetcher);
+		const warning=vi.spyOn(console,'warn').mockImplementation(()=>{});
+		try{
+			await expect(getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1d',{
+				twelveDataApiKey:'twelve-invalid-history-key',
+				twelveDataBaseUrl:'https://api.twelvedata.com',
+				finnhubApiKey:'finnhub-valid-history-key',
+				productionLicenseConfirmed:false,
+			})).resolves.toMatchObject({source:'Finnhub',candles:[{close:191}]});
+			expect(fetcher).toHaveBeenCalledTimes(2);
+		}finally{
+			warning.mockRestore();
+		}
+	});
+
+	it('returns explicitly stale last-known history if every eligible source fails',async()=>{
+		const key='last-known-stale-history-key';
+		const pastDate=new Date(Date.now()-60_000).toISOString().replace('T',' ').slice(0,19);
+		const fetcher=vi.fn()
+			.mockResolvedValueOnce(new Response(JSON.stringify({values:[
+				{datetime:pastDate,open:'190',high:'192',low:'189',close:'191',volume:'100'},
+			]}),{status:200}))
+			.mockResolvedValueOnce(new Response('unavailable',{status:503}))
+			.mockResolvedValue(new Response('unavailable',{status:503}));
+		vi.stubGlobal('fetch',fetcher);
+		const providers={twelveDataApiKey:key,twelveDataBaseUrl:'https://api.twelvedata.com',productionLicenseConfirmed:false};
+		const warning=vi.spyOn(console,'warn').mockImplementation(()=>{});
+		try{
+			vi.useFakeTimers();
+			const fresh=await getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1d',providers);
+			vi.setSystemTime(Date.now()+301_000);
+			const pending=getConfiguredMarketHistory(getMarketAsset('AAPL')!,'1d',providers);
+			await vi.runAllTimersAsync();
+			const stale=await pending;
+			expect(fresh?.isStale).toBe(false);
+			expect(stale).toMatchObject({source:'Twelve Data',isStale:true,candles:fresh?.candles});
+		}finally{
+			vi.useRealTimers();
+			warning.mockRestore();
+		}
+	});
+
+	it('keeps Twelve Data history cache identities separate by exchange',async()=>{
+		const pastDate=new Date(Date.now()-60_000).toISOString().replace('T',' ').slice(0,19);
+		const fetcher=vi.fn().mockResolvedValue(new Response(JSON.stringify({values:[
+			{datetime:pastDate,open:'190',high:'192',low:'189',close:'191',volume:'100'},
+		]}),{status:200}));
+		vi.stubGlobal('fetch',fetcher);
+		const asset=getMarketAsset('AAPL')!;
+		const providers={twelveDataApiKey:'exchange-history-cache-key',twelveDataBaseUrl:'https://api.twelvedata.com',productionLicenseConfirmed:true};
+
+		await getConfiguredMarketHistory({...asset,exchange:'NASDAQ'},'1d',providers);
+		await getConfiguredMarketHistory({...asset,exchange:'NYSE'},'1d',providers);
+
 		expect(fetcher).toHaveBeenCalledTimes(2);
+		expect(String(fetcher.mock.calls[0][0])).toContain('exchange=NASDAQ');
+		expect(String(fetcher.mock.calls[1][0])).toContain('exchange=NYSE');
 	});
 
 	it('does not make provider requests when Twelve Data is not configured',async()=>{

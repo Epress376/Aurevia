@@ -7,9 +7,6 @@ const mocks=vi.hoisted(()=>({
 	getIndicator:vi.fn(),
 	getFreeCryptoHistory:vi.fn(),
 	getFreeHistory:vi.fn(),
-	getInternalQuote:vi.fn(),
-	getInternalHistory:vi.fn(),
-	getReferenceHistory:vi.fn(),
 }));
 
 vi.mock('@/lib/market-data/provider-manager',()=>({
@@ -23,13 +20,7 @@ vi.mock('@/lib/free-market-quotes',()=>({
 	getFreeMarketHistory:mocks.getFreeHistory,
 	getFreeMarketCryptoHistory:mocks.getFreeCryptoHistory,
 }));
-vi.mock('@/lib/internal-market-data',()=>({
-	getInternalMarketQuote:mocks.getInternalQuote,
-	getInternalMarketHistory:mocks.getInternalHistory,
-	getReferenceMarketHistory:mocks.getReferenceHistory,
-}));
-
-import {DEFAULT_WATCHLIST,TIMEFRAMES,getMarketAssetForTradingSymbol,isExternalMarketDataSource,isMarketExecutionQuoteSource,isRealOrderQuoteSource} from '@/lib/live-market';
+import {DEFAULT_WATCHLIST,MarketDataError,getMarketAssetForTradingSymbol,isExternalMarketDataSource,isMarketExecutionQuoteSource,isRealOrderQuoteSource} from '@/lib/live-market';
 import {getMarketHistoryWithFallback,getMarketIndicator,getMarketQuoteWithFallback,searchMarketSymbols} from '@/lib/market-data-service';
 
 const asset={id:'AAPL',ticker:'AAPL',name:'Apple Inc.',type:'STOCK' as const,currency:'USD'};
@@ -47,28 +38,18 @@ beforeEach(()=>{
 	mocks.getIndicator.mockResolvedValue({values:[{datetime:'2026-11-05',rsi:'55.3'}]});
 	mocks.getFreeCryptoHistory.mockResolvedValue([]);
 	mocks.getFreeHistory.mockResolvedValue([]);
-	mocks.getInternalQuote.mockResolvedValue({
-		asset,price:200,change:1,changePercent:0.5,updatedAt:new Date().toISOString(),source:'Aurevia Internal',isStale:false,
-	});
-	const internalHistory=(requestedAsset:typeof asset,timeframe:'1m'|'5m'|'15m'|'30m'|'1h'|'4h'|'1d'|'1w'|'1mo'|'ytd'|'1y'|'5y')=>({
-		quote:{asset:requestedAsset,price:200,change:1,changePercent:0.5,updatedAt:new Date().toISOString(),source:'Aurevia Internal',isStale:false},
-		candles:[{time:1_800_000_000,open:199,high:201,low:198,close:200,volume:null}],
-		timeframe,interval:TIMEFRAMES.find(item=>item.id===timeframe)!.interval,source:'Aurevia Internal',
-	});
-	mocks.getInternalHistory.mockImplementation(async(requestedAsset,timeframe)=>internalHistory(requestedAsset,timeframe));
-	mocks.getReferenceHistory.mockImplementation((requestedAsset,timeframe)=>internalHistory(requestedAsset,timeframe));
 });
 
 afterEach(()=>vi.useRealTimers());
 
 describe('market-data service provider boundaries',()=>{
-	it('uses internal quotes when configured provider data is stale or invalid',async()=>{
+	it('keeps stale provider quotes labeled stale and rejects invalid timestamps',async()=>{
 		mocks.getQuote.mockResolvedValueOnce({
 			asset,price:200,change:1,changePercent:0.5,updatedAt:new Date(Date.now()-6*60_000).toISOString(),source:'Twelve Data',
 		});
-		await expect(getMarketQuoteWithFallback(asset,providers)).resolves.toMatchObject({source:'Aurevia Internal',isStale:false});
+		await expect(getMarketQuoteWithFallback(asset,providers)).resolves.toMatchObject({source:'Twelve Data',isStale:true});
 		mocks.getQuote.mockResolvedValueOnce({asset,price:200,updatedAt:'not-a-timestamp',source:'Twelve Data'});
-		await expect(getMarketQuoteWithFallback(asset,providers)).resolves.toMatchObject({source:'Aurevia Internal',isStale:false});
+		await expect(getMarketQuoteWithFallback(asset,providers)).rejects.toBeInstanceOf(MarketDataError);
 	});
 
 	it('uses a fresh free quote when a configured provider only returns stale data',async()=>{
@@ -86,9 +67,9 @@ describe('market-data service provider boundaries',()=>{
 		});
 	});
 
-	it('uses internal quotes when no configured market provider exists',async()=>{
+	it('reports unavailable when no external market provider has data',async()=>{
 		await expect(getMarketQuoteWithFallback(asset,{twelveDataApiKey:'',twelveDataBaseUrl:'',productionLicenseConfirmed:false,finnhubApiKey:'',alphaVantageApiKey:'',fmpApiKey:''}))
-			.resolves.toMatchObject({source:'Aurevia Internal',isStale:false});
+			.rejects.toBeInstanceOf(MarketDataError);
 		expect(mocks.getQuote).not.toHaveBeenCalled();
 	});
 
@@ -113,19 +94,20 @@ describe('market-data service provider boundaries',()=>{
 		expect(mocks.getQuote).not.toHaveBeenCalled();
 	});
 
-	it('falls back to internal quotes when configured and free providers return no data',async()=>{
+	it('does not manufacture quotes when configured and free providers return no data',async()=>{
 		mocks.getQuote.mockResolvedValue(null);
-		await expect(getMarketQuoteWithFallback(asset,providers)).resolves.toMatchObject({source:'Aurevia Internal',isStale:false});
+		await expect(getMarketQuoteWithFallback(asset,providers)).rejects.toBeInstanceOf(MarketDataError);
 	});
 
-	it('returns an internal quote instead of waiting on a slow configured provider',async()=>{
+	it('times out a slow provider and reports market data unavailable',async()=>{
 		vi.useFakeTimers();
 		mocks.getQuote.mockReturnValue(new Promise(()=>{}));
 
 		const pending=getMarketQuoteWithFallback(asset,providers);
+		const unavailable=expect(pending).rejects.toBeInstanceOf(MarketDataError);
 		await vi.advanceTimersByTimeAsync(1_500);
 
-		await expect(pending).resolves.toMatchObject({source:'Aurevia Internal',isStale:false});
+		await unavailable;
 	});
 
 	it('tries a fresh external fallback when the configured provider times out',async()=>{
@@ -153,12 +135,12 @@ describe('market-data service provider boundaries',()=>{
 		expect(DEFAULT_WATCHLIST).toContain('EURUSD');
 	});
 
-	it('distinguishes simulated display marks from REAL order reference quotes',()=>{
+	it('accepts only external market-data sources for execution and display quotes',()=>{
 		expect(isMarketExecutionQuoteSource('Finnhub')).toBe(true);
 		expect(isMarketExecutionQuoteSource('CoinGecko')).toBe(true);
 		expect(isMarketExecutionQuoteSource('CoinMarketCap')).toBe(true);
 		expect(isMarketExecutionQuoteSource('Massive')).toBe(true);
-		expect(isMarketExecutionQuoteSource('Aurevia Internal')).toBe(true);
+		expect(isMarketExecutionQuoteSource('Aurevia Internal')).toBe(false);
 		expect(isExternalMarketDataSource('Binance')).toBe(true);
 		expect(isExternalMarketDataSource('Frankfurter')).toBe(true);
 		expect(isRealOrderQuoteSource('Finnhub')).toBe(true);
@@ -168,121 +150,55 @@ describe('market-data service provider boundaries',()=>{
 		expect(isRealOrderQuoteSource('Aurevia Internal')).toBe(false);
 	});
 
-	it('uses CoinGecko crypto candles when configured history and Yahoo history are unavailable',async()=>{
-		mocks.getHistory.mockResolvedValue(null);
-		mocks.getFreeCryptoHistory.mockResolvedValue([{time:1_800_000_000,open:100,high:110,low:90,close:105,volume:null}]);
-
-		await expect(getMarketHistoryWithFallback({id:'BTC',ticker:'BTC-USD',name:'Bitcoin USD',type:'CRYPTO',currency:'USD'},'1d',providers))
-			.resolves.toMatchObject({source:'CoinGecko',candles:[expect.objectContaining({close:105})]});
-		expect(mocks.getFreeCryptoHistory).toHaveBeenCalledWith('BTC','5y',{
-			coingeckoApiKey:undefined,
-		});
-	});
-
-	it('allows paced CoinGecko history requests to finish within the fallback budget',async()=>{
-		vi.useFakeTimers();
-		const bitcoin={id:'BTC',ticker:'BTC-USD',name:'Bitcoin USD',type:'CRYPTO' as const,currency:'USD'};
-		mocks.getFreeCryptoHistory.mockImplementation(async()=>{
-			await new Promise(resolve=>setTimeout(resolve,3_000));
-			return [{time:1_800_000_000,open:100,high:110,low:90,close:105,volume:null}];
-		});
-		const pending=getMarketHistoryWithFallback(bitcoin,'1d',{
-			...providers,twelveDataApiKey:'',coingeckoApiKey:'coingecko-demo-test-key',
-		});
-
-		await vi.advanceTimersByTimeAsync(3_000);
-		await expect(pending).resolves.toMatchObject({source:'CoinGecko',candles:[expect.objectContaining({close:105})]});
-		expect(mocks.getFreeCryptoHistory).toHaveBeenCalledWith('BTC','5y',{
-			coingeckoApiKey:'coingecko-demo-test-key',
-		});
-	});
-
 	it('returns provider history, symbol search, and indicator data without local simulation fallback',async()=>{
-		await expect(getMarketHistoryWithFallback(asset,'1d',providers)).resolves.toMatchObject({source:'Twelve Data',candles:[expect.objectContaining({close:200})]});
+		await expect(getMarketHistoryWithFallback(asset,'1d',providers)).resolves.toMatchObject({
+			source:'Twelve Data',quote:null,timeframe:'1d',interval:'1d',
+			candles:[expect.objectContaining({close:200})],
+		});
 		await expect(searchMarketSymbols('Apple',10,providers)).resolves.toEqual({
 			results:[{symbol:'AAPL',name:'Apple Inc.'}],source:'Twelve Data',
 		});
 		await expect(getMarketIndicator('AAPL','rsi','1d',50,providers)).resolves.toMatchObject({values:[expect.objectContaining({rsi:'55.3'})]});
 	});
 
-	it('falls back to the internal catalogue and simulated technical indicators',async()=>{
+	it('keeps catalogue search local but rejects missing provider indicators',async()=>{
 		mocks.getSearch.mockResolvedValue(null);
 		mocks.getIndicator.mockResolvedValue(null);
-		const candles=Array.from({length:40},(_,index)=>({
-			time:1_800_000_000+index*86_400,
-			open:100+index,high:101+index,low:99+index,close:100+index,volume:null,
-		}));
-		mocks.getInternalHistory.mockResolvedValue({candles,source:'Aurevia Internal'});
-
 		await expect(searchMarketSymbols('Apple',10,providers)).resolves.toMatchObject({
 			source:'Aurevia Internal',results:[expect.objectContaining({symbol:'AAPL',name:'Apple Inc.'})],
 		});
-		await expect(getMarketIndicator('AAPL','ema','1d',5,providers)).resolves.toMatchObject({
-			source:'Aurevia Internal',values:expect.arrayContaining([expect.objectContaining({ema:expect.any(String)})]),
-		});
+		await expect(getMarketIndicator('AAPL','ema','1d',5,providers)).rejects.toBeInstanceOf(MarketDataError);
 	});
 
-	it('uses internal history when no configured or free provider returns candles',async()=>{
+	it('rejects missing authoritative history instead of substituting free or generated candles',async()=>{
 		mocks.getHistory.mockResolvedValue(null);
-		await expect(getMarketHistoryWithFallback(asset,'1d',providers)).resolves.toMatchObject({source:'Aurevia Internal'});
-	});
-
-	it('uses fallback history without provider keys and keeps the requested interval accurate',async()=>{
-		const noProviders={twelveDataApiKey:'',twelveDataBaseUrl:'',productionLicenseConfirmed:false,finnhubApiKey:'',alphaVantageApiKey:'',fmpApiKey:''};
-
-		await expect(getMarketHistoryWithFallback(asset,'1m',noProviders)).resolves.toMatchObject({
-			source:'Aurevia Internal',interval:'1m',candles:expect.any(Array),
-		});
-		expect(mocks.getHistory).not.toHaveBeenCalled();
+		await expect(getMarketHistoryWithFallback(asset,'1d',providers)).rejects.toBeInstanceOf(MarketDataError);
 		expect(mocks.getFreeHistory).not.toHaveBeenCalled();
-		expect(mocks.getInternalHistory).toHaveBeenCalledWith(asset,'1m');
+		expect(mocks.getFreeCryptoHistory).not.toHaveBeenCalled();
 	});
 
-	it('aggregates free daily candles to the requested weekly timeframe',async()=>{
-		mocks.getHistory.mockResolvedValue(null);
-		const monday=Date.UTC(2026,0,5)/1000;
-		mocks.getFreeHistory.mockResolvedValue([
-			{time:monday,open:100,high:103,low:99,close:102,volume:10},
-			{time:monday+86_400,open:102,high:105,low:101,close:104,volume:20},
-		]);
-
-		await expect(getMarketHistoryWithFallback(asset,'1w',providers)).resolves.toMatchObject({
-			source:'Yahoo Finance',interval:'1wk',
-			candles:[{time:monday,open:100,high:105,low:99,close:104,volume:30}],
+	it('accepts explicitly stale external history but rejects internal candle sources',async()=>{
+		mocks.getHistory.mockResolvedValueOnce({
+			candles:[{time:1_800_000_000,open:199,high:201,low:198,close:200,volume:10}],
+			source:'Finnhub',exchange:'PROVIDER_DEFAULT',isStale:true,
+			staleReason:'Provider outage',
 		});
-		expect(mocks.getFreeHistory).toHaveBeenCalledWith('AAPL','5y');
-	});
-
-	it('serves deterministic reference candles when the database-backed fallback fails',async()=>{
-		mocks.getHistory.mockResolvedValue(null);
-		mocks.getInternalHistory.mockRejectedValue(new Error('database unavailable'));
-
 		await expect(getMarketHistoryWithFallback(asset,'1d',providers)).resolves.toMatchObject({
-			source:'Aurevia Internal',interval:'1d',candles:[expect.objectContaining({close:200})],
+			source:'Finnhub',exchange:'PROVIDER_DEFAULT',isStale:true,staleReason:'Provider outage',
 		});
-		expect(mocks.getReferenceHistory).toHaveBeenCalledWith(asset,'1d');
+		mocks.getHistory.mockResolvedValueOnce({
+			candles:[{time:1_800_000_000,open:199,high:201,low:198,close:200,volume:null}],
+			source:'Aurevia Internal',exchange:'INTERNAL',isStale:false,
+		});
+		await expect(getMarketHistoryWithFallback(asset,'1d',providers)).rejects.toBeInstanceOf(MarketDataError);
 	});
 
-	it('still serves internal candles when configured and free history providers both fail',async()=>{
-		const warning=vi.spyOn(console,'warn').mockImplementation(()=>{});
-		try{
-			mocks.getHistory.mockRejectedValue(new Error('provider unavailable'));
-			mocks.getFreeHistory.mockRejectedValue(new Error('free provider unavailable'));
-
-			await expect(getMarketHistoryWithFallback(asset,'1d',providers)).resolves.toMatchObject({
-				source:'Aurevia Internal',candles:expect.any(Array),
-			});
-			expect(warning).toHaveBeenCalled();
-		}finally{
-			warning.mockRestore();
-		}
-	});
-
-	it('uses internal quotes and history without external market configuration',async()=>{
+	it('reports both quote and candle data unavailable without external providers',async()=>{
 		const noProviders={twelveDataApiKey:'',twelveDataBaseUrl:'',productionLicenseConfirmed:false,finnhubApiKey:'',alphaVantageApiKey:'',fmpApiKey:''};
-		await expect(getMarketQuoteWithFallback(asset,noProviders)).resolves.toMatchObject({source:'Aurevia Internal'});
-		await expect(getMarketHistoryWithFallback(asset,'1d',noProviders)).resolves.toMatchObject({source:'Aurevia Internal'});
+		mocks.getHistory.mockResolvedValue(null);
+		await expect(getMarketQuoteWithFallback(asset,noProviders)).rejects.toBeInstanceOf(MarketDataError);
+		await expect(getMarketHistoryWithFallback(asset,'1d',noProviders)).rejects.toBeInstanceOf(MarketDataError);
 		expect(mocks.getQuote).not.toHaveBeenCalled();
-		expect(mocks.getHistory).not.toHaveBeenCalled();
+		expect(mocks.getHistory).toHaveBeenCalledOnce();
 	});
 });

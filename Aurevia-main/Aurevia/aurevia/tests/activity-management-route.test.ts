@@ -22,6 +22,7 @@ const mocks=vi.hoisted(()=>({
 	auditCreateMany:vi.fn(),
 	notifications:vi.fn(),
 	notificationFindFirst:vi.fn(),
+	notificationUpdateMany:vi.fn(),
 	notificationDeleteMany:vi.fn(),
 	transaction:vi.fn(),
 }));
@@ -35,7 +36,7 @@ vi.mock('@/lib/db',()=>({db:{
 	fundingRequest:{findFirst:mocks.fundingFindFirst,findMany:mocks.fundingFindMany},
 	ledgerEntry:{findFirst:mocks.ledgerFindFirst,findMany:mocks.ledgerFindMany},
 	activityVisibilityPreference:{upsert:mocks.preferenceUpsert,findMany:mocks.preferenceFindMany,updateMany:mocks.preferenceUpdateMany,createMany:mocks.preferenceCreateMany,deleteMany:mocks.preferenceDeleteMany},
-	notification:{findMany:mocks.notifications,findFirst:mocks.notificationFindFirst,deleteMany:mocks.notificationDeleteMany},
+	notification:{findMany:mocks.notifications,findFirst:mocks.notificationFindFirst,updateMany:mocks.notificationUpdateMany,deleteMany:mocks.notificationDeleteMany},
 	auditLog:{createMany:mocks.auditCreateMany},
 	$transaction:mocks.transaction,
 }}));
@@ -52,7 +53,7 @@ const tx={
 	fundingRequest:{findFirst:mocks.fundingFindFirst,findMany:mocks.fundingFindMany},
 	ledgerEntry:{findFirst:mocks.ledgerFindFirst,findMany:mocks.ledgerFindMany},
 	activityVisibilityPreference:{upsert:mocks.preferenceUpsert,findMany:mocks.preferenceFindMany,updateMany:mocks.preferenceUpdateMany,createMany:mocks.preferenceCreateMany,deleteMany:mocks.preferenceDeleteMany},
-	notification:{findMany:mocks.notifications,findFirst:mocks.notificationFindFirst,deleteMany:mocks.notificationDeleteMany},
+	notification:{findMany:mocks.notifications,findFirst:mocks.notificationFindFirst,updateMany:mocks.notificationUpdateMany,deleteMany:mocks.notificationDeleteMany},
 	auditLog:{createMany:mocks.auditCreateMany},
 };
 
@@ -79,6 +80,7 @@ beforeEach(()=>{
 	mocks.auditCreateMany.mockResolvedValue({count:0});
 	mocks.notifications.mockResolvedValue([]);
 	mocks.notificationFindFirst.mockResolvedValue({id:'notification-1'});
+	mocks.notificationUpdateMany.mockResolvedValue({count:1});
 	mocks.notificationDeleteMany.mockResolvedValue({count:1});
 	mocks.transaction.mockImplementation(async(operation:(transaction:typeof tx)=>unknown)=>operation(tx));
 });
@@ -129,17 +131,21 @@ describe('user activity management',()=>{
 		expect(mocks.orderFindMany).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({id:{notIn:['order-1']}})}));
 	});
 
-	it('permanently deletes only a read, delivery-free notification in the active mode',async()=>{
-		const response=await userManage(makeRequest('/api/activity/manage',{action:'permanently-delete',items:[{source:'notification',id:'notification-1'}]}));
+	it('restores a hidden notification to the authenticated user account and clears its visibility preference',async()=>{
+		const response=await userManage(makeRequest('/api/activity/manage',{action:'restore',items:[{source:'notification',id:'notification-1'}]}));
 		expect(response.status).toBe(200);
-		expect(mocks.notificationFindFirst).toHaveBeenCalledWith({where:{id:'notification-1',userId:'owner-1',isRead:true,pushOutbox:null,OR:[{accountMode:'DEMO'},{accountMode:null}]},select:{id:true}});
-		expect(mocks.notificationDeleteMany).toHaveBeenCalled();
-		expect(mocks.preferenceDeleteMany).toHaveBeenCalledWith({where:{userId:'owner-1',sourceType:'notification',sourceId:'notification-1'}});
+		expect(mocks.notificationFindFirst).toHaveBeenCalledWith({where:{id:'notification-1',userId:'owner-1',OR:[{accountMode:'DEMO'},{accountMode:null}]},select:{id:true}});
+		expect(mocks.notificationUpdateMany).toHaveBeenCalledWith({where:{id:'notification-1',userId:'owner-1',OR:[{accountMode:'DEMO'},{accountMode:null}]},data:{archivedAt:null}});
+		expect(mocks.preferenceUpsert).toHaveBeenCalledWith(expect.objectContaining({
+			where:{userId_accountMode_sourceType_sourceId:{userId:'owner-1',accountMode:'DEMO',sourceType:'notification',sourceId:'notification-1'}},
+			update:{archivedAt:null,hiddenAt:null},
+		}));
+		expect(mocks.notificationDeleteMany).not.toHaveBeenCalled();
 	});
 
-	it('refuses to permanently delete financial activity through the activity manager',async()=>{
+	it('rejects permanent deletion requests through the user activity manager',async()=>{
 		const response=await userManage(makeRequest('/api/activity/manage',{action:'permanently-delete',items:[{source:'order',id:'order-1'}]}));
-		expect(await response.json()).toMatchObject({affected:0,results:[{eligible:false}]});
+		expect(response.status).toBe(400);
 		expect(mocks.orderFindFirst).not.toHaveBeenCalled();
 		expect(mocks.notificationDeleteMany).not.toHaveBeenCalled();
 	});
@@ -165,13 +171,18 @@ describe('administrator activity management',()=>{
 		expect(mocks.auditCreateMany).not.toHaveBeenCalled();
 	});
 
-	it('audits permanent deletion of eligible notifications across a selected user account',async()=>{
+	it('rejects permanent deletion requests through administrator activity management',async()=>{
 		mocks.userFindUnique.mockResolvedValueOnce({id:'target-1',status:'ACTIVE'});
 		const response=await adminManage(makeRequest('/api/admin/activity',{action:'permanently-delete',targetUserId:'target-1',accountMode:'DEMO',items:[{source:'notification',id:'notification-1'}]}));
-		expect(response.status).toBe(200);
-		expect(mocks.auditCreateMany).toHaveBeenCalledWith({data:[expect.objectContaining({
-			actorId:'admin-1',action:'ADMIN_ACTIVITY_PERMANENTLY_DELETE',entity:'ACTIVITY_MANAGEMENT',entityId:'notification-1',
-			metadata:expect.objectContaining({targetUserId:'target-1',activityType:'notification',outcome:'SUCCESS'}),
-		})]});
+		expect(response.status).toBe(400);
+		expect(mocks.notificationDeleteMany).not.toHaveBeenCalled();
+		expect(mocks.auditCreateMany).not.toHaveBeenCalled();
+	});
+
+	it('requires an administrator reason before hiding user activity',async()=>{
+		const response=await adminManage(makeRequest('/api/admin/activity',{action:'hide',targetUserId:'target-1',accountMode:'REAL',items:[{source:'order',id:'order-1'}]}));
+		expect(response.status).toBe(400);
+		expect(mocks.userFindUnique).not.toHaveBeenCalled();
+		expect(mocks.preferenceUpsert).not.toHaveBeenCalled();
 	});
 });

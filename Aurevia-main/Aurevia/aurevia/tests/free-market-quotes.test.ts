@@ -1,7 +1,13 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
-import {getFreeMarketCryptoHistory,getFreeMarketQuote,getFreeMarketTopOfBook} from '@/lib/free-market-quotes';
+import {
+	getFreeMarketCryptoHistory,
+	getFreeMarketQuote,
+	getFreeMarketTopOfBook,
+	resetFreeProviderCooldownsForTests,
+} from '@/lib/free-market-quotes';
 
 afterEach(()=>{
+	resetFreeProviderCooldownsForTests();
 	vi.useRealTimers();
 	vi.unstubAllEnvs();
 	vi.unstubAllGlobals();
@@ -78,10 +84,19 @@ describe('free market quote freshness',()=>{
 		}));
 		vi.stubGlobal('fetch',fetcher);
 
-		await expect(getFreeMarketQuote('BTC',{binanceApiKey:'binance-test-key'})).resolves.toMatchObject({source:'Binance'});
+		await expect(getFreeMarketQuote('BTCUSDT',{binanceApiKey:'binance-test-key'})).resolves.toMatchObject({source:'Binance'});
 
 		expect(fetcher).toHaveBeenCalledOnce();
 		expect(fetcher.mock.calls[0][1]).toMatchObject({headers:expect.objectContaining({'X-MBX-APIKEY':'binance-test-key'})});
+	});
+
+	it('does not present a Binance USDT quote as a USD quote',async()=>{
+		const fetcher=vi.fn().mockResolvedValue(jsonResponse({}));
+		vi.stubGlobal('fetch',fetcher);
+
+		await getFreeMarketQuote('BTC');
+
+		expect(fetcher.mock.calls.some(([input])=>String(input).includes('data-api.binance.vision'))).toBe(false);
 	});
 
 	describe('free market top of book',()=>{
@@ -96,7 +111,7 @@ describe('free market quote freshness',()=>{
 			vi.stubGlobal('fetch',fetcher);
 
 			await expect(getFreeMarketTopOfBook(
-				{id:'BTC',ticker:'BTC-USD',type:'CRYPTO'},
+				{id:'BTC',ticker:'BTC-USDT',type:'CRYPTO'},
 				{binanceApiKey:'binance-test-key'},
 			)).resolves.toEqual({
 				bid:99.5,ask:100.5,updatedAt:now.toISOString(),source:'Binance',
@@ -112,7 +127,7 @@ describe('free market quote freshness',()=>{
 			}));
 			vi.stubGlobal('fetch',fetcher);
 
-			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USD',type:'CRYPTO'}))
+			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USDT',type:'CRYPTO'}))
 				.resolves.toMatchObject({bid:99.5,ask:100.5,source:'Binance',isStale:false});
 
 			expect(String(fetcher.mock.calls[0][0])).toBe('https://data-api.binance.vision/api/v3/depth?symbol=BTCUSDT&limit=10');
@@ -125,7 +140,7 @@ describe('free market quote freshness',()=>{
 			}));
 			vi.stubGlobal('fetch',fetcher);
 
-			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USD',type:'CRYPTO'})).resolves.toBeNull();
+			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USDT',type:'CRYPTO'})).resolves.toBeNull();
 		});
 
 		it('rejects empty books and Binance provider errors',async()=>{
@@ -134,9 +149,31 @@ describe('free market quote freshness',()=>{
 				.mockResolvedValueOnce(new Response('',{status:503}));
 			vi.stubGlobal('fetch',fetcher);
 
-			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USD',type:'CRYPTO'})).resolves.toBeNull();
-			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USD',type:'CRYPTO'})).resolves.toBeNull();
+			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USDT',type:'CRYPTO'})).resolves.toBeNull();
+			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USDT',type:'CRYPTO'})).resolves.toBeNull();
 			expect(fetcher).toHaveBeenCalledTimes(2);
+		});
+
+		it('backs off after Binance rate limits for the same credential',async()=>{
+			const fetcher=vi.fn().mockResolvedValue(
+				new Response('',{status:429,headers:{'retry-after':'120'}}),
+			);
+			vi.stubGlobal('fetch',fetcher);
+			const asset={id:'BTC',ticker:'BTC-USDT',type:'CRYPTO'};
+			const providers={binanceApiKey:'binance-rate-limit-test-key'};
+
+			await expect(getFreeMarketTopOfBook(asset,providers)).resolves.toBeNull();
+			await expect(getFreeMarketTopOfBook(asset,providers)).resolves.toBeNull();
+
+			expect(fetcher).toHaveBeenCalledOnce();
+		});
+
+		it('does not label the Binance USDT order book as a USD order book',async()=>{
+			const fetcher=vi.fn();
+			vi.stubGlobal('fetch',fetcher);
+
+			await expect(getFreeMarketTopOfBook({id:'BTC',ticker:'BTC-USD',type:'CRYPTO'})).resolves.toBeNull();
+			expect(fetcher).not.toHaveBeenCalled();
 		});
 
 		it.each(['AAPL','MSFT','NVDA'])('uses a fresh Massive NBBO response for %s with Bearer authentication',async ticker=>{
@@ -248,7 +285,7 @@ describe('free market quote freshness',()=>{
 		}));
 		vi.stubGlobal('fetch',fetcher);
 
-		const quote=await getFreeMarketQuote('BTC');
+		const quote=await getFreeMarketQuote('BTCUSDT');
 
 		expect(quote).toMatchObject({
 			source:'Binance',
@@ -267,7 +304,7 @@ describe('free market quote freshness',()=>{
 		}));
 		vi.stubGlobal('fetch',fetcher);
 
-		await expect(getFreeMarketQuote('BTC')).resolves.toMatchObject({
+		await expect(getFreeMarketQuote('BTCUSDT')).resolves.toMatchObject({
 			source:'Binance',
 			updatedAt:'2026-12-01T11:54:00.000Z',
 			isStale:true,
@@ -288,7 +325,7 @@ describe('free market quote freshness',()=>{
 		});
 		vi.stubGlobal('fetch',fetcher);
 
-		await expect(getFreeMarketQuote('BTC')).resolves.toBeNull();
+		await expect(getFreeMarketQuote('BTCUSDT')).resolves.toBeNull();
 	});
 
 	it('rejects provider timestamps in the future',async()=>{
@@ -306,7 +343,7 @@ describe('free market quote freshness',()=>{
 		});
 		vi.stubGlobal('fetch',fetcher);
 
-		await expect(getFreeMarketQuote('BTC')).resolves.toBeNull();
+		await expect(getFreeMarketQuote('BTCUSDT')).resolves.toBeNull();
 	});
 
 	it('requests and respects CoinGecko last-updated timestamps',async()=>{
@@ -354,7 +391,7 @@ describe('free market quote freshness',()=>{
 
 		const binanceCall=fetcher.mock.calls.find(([input])=>String(input).includes('data-api.binance.vision'));
 		const coinGeckoCalls=fetcher.mock.calls.filter(([input])=>String(input).includes('coingecko.com'));
-		expect(binanceCall?.[1].headers).not.toHaveProperty('x-cg-demo-api-key');
+		expect(binanceCall).toBeUndefined();
 		expect(coinGeckoCalls.length).toBeGreaterThan(0);
 		expect(coinGeckoCalls.every(([,options])=>options.headers['x-cg-demo-api-key']==='coingecko-test-key')).toBe(true);
 	});

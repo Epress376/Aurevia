@@ -4,8 +4,7 @@ import { useSession } from "next-auth/react";
 import dynamic from "next/dynamic";
 import Nav from "@/components/Nav";
 import { useLocale } from "@/lib/i18n-context";
-import {TIMEFRAMES,getMarketAssetForTradingSymbol,isExternalMarketDataSource,isMarketExecutionQuoteSource,isRealOrderQuoteSource,type MarketQuote,type TimeframeId} from "@/lib/live-market";
-import {normalizeDemoTradeCandles} from "@/lib/demo-trade-chart";
+import {MARKET_ASSETS,TIMEFRAMES,getMarketAssetForTradingSymbol,isExternalMarketDataSource,isMarketExecutionQuoteSource,type MarketQuote,type TimeframeId} from "@/lib/live-market";
 import {marketHistoryCacheKey,readMarketHistoryCache,writeMarketHistoryCache,type MarketHistoryResponse} from "@/lib/market-history-cache";
 import {getOrCreateDeviceId,readWorkspaceState,workspaceStorageKey,writeWorkspaceState} from "@/lib/workspace-persistence";
 import {MINIMUM_ORDER_NOTIONAL_USD} from "@/lib/trade-constants";
@@ -48,13 +47,10 @@ type PositionResponse=Omit<Pos,"quantity"|"entryPrice"|"margin"|"instrument">&{
 type PortfolioResponse={cashBalance:NumericValue};
 type WalletResponse={accountMode:"DEMO"|"REAL";balances?:Array<{currency:string;availableBalance?:NumericValue;reservedBalance?:NumericValue}>};
 type OrderBookLevel={price:number;quantity:number};
-type OrderBook={kind?:"SIMULATED_BOOK"|"TOP_OF_BOOK";bids?:OrderBookLevel[];asks?:OrderBookLevel[];symbol?:string;last?:number|null;bid?:number|null;ask?:number|null;spread?:number|null;change?:number|null;changePercent?:number|null;marketStatus?:'OPEN'|'CLOSED'|'PREMARKET'|'AFTER_HOURS'|'UNKNOWN';source?:string;quoteSource?:string|null;timestampKind?:'OBSERVED'|'PROVIDER';updatedAt?:string;depthAvailable?:false;error?:string};
+type OrderBook={kind?:"TOP_OF_BOOK";bids?:OrderBookLevel[];asks?:OrderBookLevel[];symbol?:string;last?:number|null;bid?:number|null;ask?:number|null;spread?:number|null;change?:number|null;changePercent?:number|null;marketStatus?:'OPEN'|'CLOSED'|'PREMARKET'|'AFTER_HOURS'|'UNKNOWN';source?:string;quoteSource?:string|null;timestampKind?:'OBSERVED'|'PROVIDER';updatedAt?:string;depthAvailable?:false;error?:string};
 type LiveQuotesResponse={quotes:Array<MarketQuote|{asset:MarketQuote['asset'];error:string}>};
 type MarketUpdate={symbol:string;price:number;change:number;changePercent:number;source:string;dataMode:'SIMULATED'|'LIVE';lastUpdatedAt:string};
 type TradeMessage={text:string;kind:'error'|'success'|'info'};
-const LIVE_TRADE_ASSET_IDS=["BTC","ETH","EURUSD","AAPL","MSFT","NVDA","AMZN","GOOGL","TSLA","DJI","SPX","NASDAQ"];
-const DEMO_CANDLE_RANGES:Record<TimeframeId,string>={ "1m":"1d","3m":"1d","5m":"5d","15m":"1m","30m":"3m","1h":"1y","4h":"1y","1d":"max","1w":"max","1mo":"max",ytd:"max","1y":"max","5y":"max"};
-
 function normalizedSymbol(value:string){return value.toUpperCase().replace(/[^A-Z0-9]/g,"")}
 function isFailedOrder(order:Order){return order.status==='REJECTED'||order.status==='FAILED'}
 function formatBookUpdate(value?:string){
@@ -63,16 +59,13 @@ function formatBookUpdate(value?:string){
 	return Number.isFinite(timestamp)?new Date(timestamp).toLocaleTimeString():null;
 }
 
-async function loadTradingMarkets(mode:"DEMO"|"REAL",initialInstrumentResponse?:Response):Promise<I[]>{
+async function loadTradingMarkets(initialInstrumentResponse?:Response):Promise<I[]>{
   const [instrumentResponse,quoteResponse]=await Promise.all([
     initialInstrumentResponse?Promise.resolve(initialInstrumentResponse):fetch("/api/market",{cache:"no-store"}),
-    mode==="REAL"
-      ?fetch(`/api/live-markets?symbols=${LIVE_TRADE_ASSET_IDS.join(",")}`,{cache:"no-store"}).catch(()=>null)
-      :Promise.resolve(null),
+    fetch(`/api/live-markets?symbols=${MARKET_ASSETS.map(asset=>asset.id).join(",")}`,{cache:"no-store"}).catch(()=>null),
   ]);
   if(!instrumentResponse.ok)throw new Error("Unable to load trading instruments.");
   const instruments=await instrumentResponse.json() as I[];
-  if(mode==="DEMO")return instruments.map(item=>({...item,price:Number(item.price),updatedAt:item.lastUpdatedAt||item.updatedAt}));
 
   let quotes:Array<MarketQuote|{asset:MarketQuote['asset'];error:string}>=[];
   if(quoteResponse?.ok){
@@ -82,34 +75,20 @@ async function loadTradingMarkets(mode:"DEMO"|"REAL",initialInstrumentResponse?:
     }catch{}
   }
   const availableQuotes=quotes.filter((quote):quote is MarketQuote=>{
-    if(!("price"in quote)||!Number.isFinite(quote.price)||quote.isStale||!isRealOrderQuoteSource(quote.source))return false;
+    if(!("price"in quote)||!Number.isFinite(quote.price)||quote.isStale||!isExternalMarketDataSource(quote.source))return false;
     const age=Date.now()-Date.parse(quote.updatedAt);
     return age<=30_000&&age>=-5_000;
   });
   return instruments.flatMap(instrument=>{
-    const internalPrice=Number(instrument.price);
-    const internalUpdatedAt=instrument.lastUpdatedAt||instrument.updatedAt;
-    const internalFields={internalPrice,internalUpdatedAt,baseAsset:instrument.baseAsset,quoteAsset:instrument.quoteAsset};
     const symbol=normalizedSymbol(instrument.symbol);
     const quote=availableQuotes.find(item=>
       symbol===normalizedSymbol(item.asset.id)||
       symbol===normalizedSymbol(item.asset.ticker)||
       item.asset.id==="BTC"&&symbol==="BTCUSD",
     );
-    if(!quote||!['STOCK','CRYPTO'].includes(quote.asset.type)){
-      const supportedAsset=getMarketAssetForTradingSymbol(instrument.symbol);
-      return supportedAsset?[{
-        ...instrument,
-        ...internalFields,
-        price:Number(instrument.price),
-        updatedAt:internalUpdatedAt,
-        assetId:supportedAsset.id,
-        assetType:supportedAsset.type,
-      }]:[];
-    }
+    if(!quote)return [];
     return [{
       ...instrument,
-      ...internalFields,
       price:quote.price,
       change:quote.changePercent,
       updatedAt:quote.updatedAt,
@@ -163,6 +142,7 @@ export default function Trade() {
   const [chartTimeframe,setChartTimeframe]=useState<TimeframeId>("1m");
   const [liveCandles,setLiveCandles]=useState<Array<{time:number;open:number;high:number;low:number;close:number;volume:number|null}>>([]);
   const [chartSource,setChartSource]=useState<string>();
+  const [chartHistoryStale,setChartHistoryStale]=useState(false);
   const [demoChartQuote,setDemoChartQuote]=useState<MarketQuote>();
   const [chartLoading,setChartLoading]=useState(false);
   const [chartError,setChartError]=useState("");
@@ -217,19 +197,16 @@ export default function Trade() {
     setAvailableBalance(null);
     setOrders([]);
     setPositions([]);
-    setItems([]);
-    setMarketOwnerUserId('');
-    setSelected("");
     setMessage(null);
     let marketRefreshInFlight=true;
     const marketPromise=fetch("/api/market",{cache:"no-store"})
-      .then(response=>loadTradingMarkets(activeMode||"DEMO",response))
+      .then(response=>loadTradingMarkets(response))
       .then(market=>{
         if(!active)return;
         setItems(market);
         setMarketOwnerUserId(session?.user?.id||'');
         setSelected(current=>market.some(item=>item.id===current)?current:chooseMarketForSession(market));
-        if(activeMode==="REAL"&&!market.length)setMessage({text:"Current market quotes are unavailable. Refresh to try again.",kind:'info'});
+        if(!market.length)setMessage({text:"Current external market quotes are unavailable. Refresh to try again.",kind:'info'});
       })
       .catch(()=>{
         if(active)setMessage({text:activeMode==="REAL"?"Market quotes could not load. Refresh to try again.":"Trading data could not load. Refresh to retry.",kind:'error'});
@@ -252,7 +229,7 @@ export default function Trade() {
         activeMode=currencyWalletData.accountMode;
         if(activeMode!==(session?.user?.accountMode)){
           setAccountMode(activeMode);
-          void marketPromise.then(()=>loadTradingMarkets(activeMode!)).then(market=>{
+          void marketPromise.then(()=>loadTradingMarkets()).then(market=>{
             if(!active)return;
             setItems(market);
             setMarketOwnerUserId(session?.user?.id||'');
@@ -293,13 +270,13 @@ export default function Trade() {
       if(!activeMode||marketRefreshInFlight)return;
       marketRefreshInFlight=true;
       try{
-        const market=await loadTradingMarkets(activeMode);
+        const market=await loadTradingMarkets();
         if(!active)return;
         setItems(market);
         setMarketOwnerUserId(session?.user?.id||'');
         setSelected(current=>market.some(item=>item.id===current)?current:chooseMarketForSession(market));
         if(activeMode==="DEMO")updateStore(market);
-        if(activeMode==="REAL"&&!market.length)setMessage({text:"Current market quotes are unavailable. Refresh to try again.",kind:'info'});
+        if(!market.length)setMessage({text:"Current external market quotes are unavailable. Refresh to try again.",kind:'info'});
         else setMessage(current=>current?.text.startsWith("Current market quotes")||current?.text.startsWith("Market quotes")?null:current);
       }catch{
         if(active&&activeMode==="REAL"){
@@ -324,13 +301,10 @@ export default function Trade() {
       setItems(current=>current.map(item=>{
         const update=updates.find(entry=>
           entry.symbol===(item.assetId||item.symbol)&&Number.isFinite(entry.price)&&(
-            accountMode==="DEMO"
-              ?entry.dataMode==="SIMULATED"
-              :entry.dataMode==="LIVE"&&isExternalMarketDataSource(entry.source)
+            entry.dataMode==="LIVE"&&isExternalMarketDataSource(entry.source)
           ),
         );
         if(!update)return item;
-        if(accountMode==="DEMO")return {...item,price:update.price,change:update.change,updatedAt:update.lastUpdatedAt,lastUpdatedAt:update.lastUpdatedAt};
         if(!item.liveQuote)return item;
         const liveQuote={...item.liveQuote,price:update.price,change:update.change,changePercent:update.changePercent,source:update.source,updatedAt:update.lastUpdatedAt,isStale:false};
         return {...item,price:update.price,change:update.changePercent,updatedAt:update.lastUpdatedAt,lastUpdatedAt:update.lastUpdatedAt,source:update.source,liveQuote};
@@ -348,9 +322,9 @@ export default function Trade() {
         const response=await fetch(`/api/orderbook?instrumentId=${encodeURIComponent(selected)}`,{cache:'no-store'});
         const result=await response.json() as OrderBook;
         if(!active)return;
-        setBook(response.ok?result:{kind:accountMode==='REAL'?'TOP_OF_BOOK':'SIMULATED_BOOK',error:result.error||'Market data is unavailable.'});
+        setBook(response.ok?result:{kind:'TOP_OF_BOOK',error:result.error||'Market data is unavailable.'});
       }catch{
-        if(active)setBook({kind:accountMode==='REAL'?'TOP_OF_BOOK':'SIMULATED_BOOK',error:'Market data is temporarily unavailable.'});
+        if(active)setBook({kind:'TOP_OF_BOOK',error:'Market data is temporarily unavailable.'});
       }
     };
     setBook({});
@@ -360,6 +334,7 @@ export default function Trade() {
   }, [selected,accountMode]);
   const cur = items.find((i) => i.id === selected);
   const chartAssetId=cur?.assetId||getMarketAssetForTradingSymbol(cur?.symbol||'')?.id;
+  const chartExchange=getMarketAssetForTradingSymbol(cur?.symbol||'')?.exchange;
   const demoProviderQuote=demoChartQuote?.asset.id===chartAssetId?demoChartQuote:undefined;
   function selectInstrument(instrument:I){
     setSelected(instrument.id);
@@ -370,8 +345,8 @@ export default function Trade() {
   }
   const pnl = (p: Pos) => {
     const mark=items.find(item=>item.symbol===p.instrument.symbol);
-    if(accountMode==="REAL"&&!mark?.liveQuote)return null;
-    const price=mark?.price??(accountMode==="DEMO"?p.instrument.price:null);
+    if(!mark?.liveQuote||!isExternalMarketDataSource(mark.liveQuote.source)||mark.liveQuote.isStale)return null;
+    const price=mark.price;
     if(price===null)return null;
     return p.side==="BUY"?(price-p.entryPrice)*p.quantity:(p.entryPrice-price)*p.quantity;
   };
@@ -380,21 +355,37 @@ export default function Trade() {
     currentChartPrice.current=cur?.price;
   },[cur?.liveQuote,cur?.price]);
   useEffect(()=>{
-    if(!['DEMO','REAL'].includes(accountMode)||(!chartAssetId&&accountMode!=="DEMO")){
+    if(!chartAssetId||!selected){
       setLiveCandles([]);
       setChartSource(undefined);
+      setChartHistoryStale(false);
       setChartLoading(false);
-      setChartError(selected?"Market history is unavailable for this instrument.":"");
+      setChartError(selected?"External history is unavailable for this instrument.":"");
       return;
     }
     let active=true;
-    setLiveCandles([]);
-    setChartSource(undefined);
     setChartQuoteOnly(false);
     setSavedChartHistory(null);
     setSavedHistoryAnalysis(null);
     setSavedHistoryAnalysisError("");
     providerHistoryLoaded.current=false;
+    let cached:MarketHistoryResponse|undefined;
+    try{
+      cached=readMarketHistoryCache(window.localStorage,marketHistoryCacheKey('External market data',chartExchange,chartAssetId,chartTimeframe));
+    }catch(error){
+      console.warn('Saved chart history could not be restored.',error instanceof Error?error.name:'UnknownError');
+    }
+    if(cached?.isCached&&isExternalMarketDataSource(cached.source)&&cached.candles.length){
+      setSavedChartHistory(cached);
+      setLiveCandles(cached.candles);
+      setChartSource(cached.source);
+      setChartHistoryStale(true);
+      providerHistoryLoaded.current=true;
+    }else{
+      setLiveCandles([]);
+      setChartSource(undefined);
+      setChartHistoryStale(false);
+    }
     let historyLoadInFlight=false;
     const loadHistory=async()=>{
       if(historyLoadInFlight)return;
@@ -403,56 +394,52 @@ export default function Trade() {
       setChartError("");
       const interval=TIMEFRAMES.find(item=>item.id===chartTimeframe)?.interval||"1m";
       try{
-        let history:{candles:typeof liveCandles;source:string};
-        if(!chartAssetId){
-          if(!selected)return;
-          const response=await fetch(`/api/candles?instrumentId=${encodeURIComponent(selected)}&range=${DEMO_CANDLE_RANGES[chartTimeframe]}&limit=500`,{cache:"no-store"});
-          if(!response.ok)throw new Error("Simulated market candles are unavailable.");
-          const rows=await response.json() as Array<{ts:string;open:number|string;high:number|string;low:number|string;close:number|string;volume:number|string|null}>;
-          history={candles:normalizeDemoTradeCandles(rows,interval),source:"Aurevia DEMO"};
-        }else{
-          const response=await fetch(`/api/live-markets/${encodeURIComponent(chartAssetId)}?timeframe=${chartTimeframe}`,{cache:"no-store"});
-          const result=await response.json();
-          if(!response.ok)throw new Error(typeof result.error==="string"?result.error:"Market chart data is unavailable.");
-          const providerHistory=result as {candles:typeof liveCandles;source?:string};
-          const supportedHistory=!!providerHistory.source&&isMarketExecutionQuoteSource(providerHistory.source);
-          if(!providerHistory.source||!supportedHistory||!Array.isArray(providerHistory.candles)||!providerHistory.candles.length)throw new Error("Market chart data is unavailable.");
-          history={candles:providerHistory.candles,source:providerHistory.source};
-          writeMarketHistoryCache(window.localStorage,marketHistoryCacheKey(chartAssetId,chartTimeframe),{
-            quote:null,candles:providerHistory.candles,timeframe:chartTimeframe,
-            interval,source:providerHistory.source,
-          });
-        }
+        const response=await fetch(`/api/live-markets/${encodeURIComponent(chartAssetId)}?timeframe=${chartTimeframe}`,{cache:"no-store"});
+        const result=await response.json();
+        if(!response.ok)throw new Error(typeof result.error==="string"?result.error:"External chart history is unavailable.");
+        const providerHistory=result as {candles:typeof liveCandles;source?:string;exchange?:string|null;isStale?:boolean;staleReason?:string};
+        if(!providerHistory.source||!isExternalMarketDataSource(providerHistory.source)||!Array.isArray(providerHistory.candles)||!providerHistory.candles.length)throw new Error("External chart history is unavailable.");
+        const history={candles:providerHistory.candles,source:providerHistory.source,exchange:providerHistory.exchange??null,isStale:providerHistory.isStale??false,staleReason:providerHistory.staleReason};
+        writeMarketHistoryCache(window.localStorage,marketHistoryCacheKey('External market data',chartExchange,chartAssetId,chartTimeframe),{
+          quote:null,candles:history.candles,timeframe:chartTimeframe,
+          interval,source:history.source,exchange:history.exchange,isStale:history.isStale,staleReason:history.staleReason,
+        });
         if(active){
           providerHistoryLoaded.current=true;
           setSavedChartHistory(null);
           setLiveCandles(history.candles);
           setChartSource(history.source);
+          setChartHistoryStale(history.isStale);
           setChartQuoteOnly(false);
         }
       }catch(error){
         if(active){
-          const cached=chartAssetId
-            ?readMarketHistoryCache(window.localStorage,marketHistoryCacheKey(chartAssetId,chartTimeframe))
-            :undefined;
-          if(cached?.isCached&&cached.cachedAt&&isExternalMarketDataSource(cached.source)&&cached.candles.length){
+          let cachedHistory:MarketHistoryResponse|undefined;
+          try{
+            cachedHistory=readMarketHistoryCache(window.localStorage,marketHistoryCacheKey('External market data',chartExchange,chartAssetId,chartTimeframe));
+          }catch(cacheError){
+            console.warn('Saved chart history could not be restored.',cacheError instanceof Error?cacheError.name:'UnknownError');
+          }
+          if(cachedHistory?.isCached&&cachedHistory.cachedAt&&isExternalMarketDataSource(cachedHistory.source)&&cachedHistory.candles.length){
             providerHistoryLoaded.current=true;
-            setSavedChartHistory(cached);
+            setSavedChartHistory(cachedHistory);
             setSavedHistoryAnalysis(null);
             setSavedHistoryAnalysisError("");
-            setLiveCandles(cached.candles);
-            setChartSource(cached.source);
+            setLiveCandles(cachedHistory.candles);
+            setChartSource(cachedHistory.source);
+            setChartHistoryStale(true);
             setChartQuoteOnly(false);
             setChartError("");
             return;
           }
           const quote=currentLiveQuote.current;
           const quoteAge=quote?Date.now()-Date.parse(quote.updatedAt):Infinity;
-          const quoteIsFresh=accountMode==="REAL"&&!!quote&&isMarketExecutionQuoteSource(quote.source)&&
+          const quoteIsFresh=!!quote&&isExternalMarketDataSource(quote.source)&&isMarketExecutionQuoteSource(quote.source)&&
             !quote.isStale&&Number.isFinite(quote.price)&&quote.price>0&&quoteAge>=-5_000&&quoteAge<=30_000;
           if(!providerHistoryLoaded.current&&quoteIsFresh&&quote){
             setLiveCandles([]);
             setChartSource(quote.source);
+            setChartHistoryStale(false);
             setChartQuoteOnly(true);
             setChartError("");
           }else setChartError(error instanceof Error?error.message:"Market chart data is unavailable.");
@@ -465,7 +452,7 @@ export default function Trade() {
     void loadHistory();
     const timer=window.setInterval(()=>void loadHistory(),chartTimeframe==="1m"||chartTimeframe==="5m"?15_000:60_000);
     return()=>{active=false;window.clearInterval(timer);};
-  },[accountMode,chartAssetId,chartTimeframe,selected]);
+  },[chartAssetId,chartExchange,chartTimeframe,selected]);
   useEffect(()=>{
     if(accountMode!=="DEMO"||!chartAssetId){setDemoChartQuote(undefined);return}
     let active=true;
@@ -487,7 +474,7 @@ export default function Trade() {
     return()=>{active=false;window.clearInterval(timer);};
   },[accountMode,chartAssetId]);
   const expectedExecutionPrice=side==="BUY"?cur?.liveQuote?.ask:cur?.liveQuote?.bid;
-  const estimatedPrice=accountMode==="REAL"?expectedExecutionPrice??undefined:cur?.price;
+  const estimatedPrice=expectedExecutionPrice??cur?.liveQuote?.price;
   const selectedBaseCurrency=(cur?.baseAsset||cur?.symbol.split('/')[0]||'').toUpperCase();
   const selectedQuoteCurrency=(cur?.quoteAsset||cur?.symbol.split('/')[1]||'USD').toUpperCase();
   const tradeWalletCurrency=side==="BUY"?selectedQuoteCurrency:selectedBaseCurrency;
@@ -506,9 +493,9 @@ export default function Trade() {
   const estimatedTradeValue=side==="BUY"?estimatedNotional+estimatedFee:Math.max(0,estimatedNotional-estimatedFee);
   const availableTradeBalance=accountMode==="REAL"?Number(tradeWalletBalance?.availableBalance??0):availableBalance;
   const reservedTradeBalance=Number(tradeWalletBalance?.reservedBalance??0);
-  const internalQuoteAge=cur?.liveQuote?.updatedAt?clock-Date.parse(cur.liveQuote.updatedAt):Infinity;
-  const realExecutionQuoteFresh=accountMode!=="REAL"||
-    (Number.isFinite(estimatedPrice)&&Number(estimatedPrice)>0&&Number.isFinite(internalQuoteAge)&&internalQuoteAge>=-5_000&&internalQuoteAge<=30_000);
+  const executionQuoteAge=cur?.liveQuote?.updatedAt?clock-Date.parse(cur.liveQuote.updatedAt):Infinity;
+  const executionQuoteFresh=!!cur?.liveQuote&&isExternalMarketDataSource(cur.liveQuote.source)&&!cur.liveQuote.isStale&&
+    Number.isFinite(estimatedPrice)&&Number(estimatedPrice)>0&&Number.isFinite(executionQuoteAge)&&executionQuoteAge>=-5_000&&executionQuoteAge<=30_000;
   const formatWalletAmount=(value:number|null|undefined,currency:string)=>{
     if(value===null||value===undefined||!Number.isFinite(value))return "—";
     if(["USD","EUR","GBP","JPY","CAD","AUD","CHF"].includes(currency)){
@@ -565,8 +552,8 @@ export default function Trade() {
   async function place(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (placing||orderOutcomeUnknown) return;
-    if(!cur||!realExecutionQuoteFresh){
-      setMessage({text:"A fresh provider bid/ask quote is required before submitting this internal simulated order.",kind:'error'});
+    if(!cur||!cur.liveQuote||!executionQuoteFresh){
+      setMessage({text:"A fresh external market quote is required before submitting this internal simulated order.",kind:'error'});
       return;
     }
     setPlacing(true);
@@ -578,8 +565,8 @@ export default function Trade() {
       quantity: requestedQuantity,
       price: type === "LIMIT" && price ? Number(price) : undefined,
       stopPrice: type === "STOP" && price ? Number(price) : undefined,
-      expectedPrice:accountMode==="REAL"?Number(estimatedPrice):cur.price,
-      observedAt:accountMode==="REAL"?cur.liveQuote!.updatedAt:cur.updatedAt,
+      expectedPrice:Number(estimatedPrice),
+      observedAt:cur.liveQuote.updatedAt,
     };
     let response:Response;
     try{
@@ -710,8 +697,8 @@ export default function Trade() {
                   </div>
                 </div>
                 <div className="trade-live-chart">
-                  {chartAssetId||accountMode==="DEMO"&&selected?
-                    <LivePriceChart candles={liveCandles} quote={(accountMode==="REAL"?cur?.liveQuote:demoChartQuote)||undefined} timeframe={chartTimeframe} onTimeframeChange={setChartTimeframe} onBuy={()=>{setSide('BUY');orderTicketRef.current?.scrollIntoView({behavior:'smooth',block:'start'})}} onSell={()=>{setSide('SELL');orderTicketRef.current?.scrollIntoView({behavior:'smooth',block:'start'})}} source={chartSource} loading={chartLoading} error={dismissedChartError?'':chartError} allowSimulatedHistory={accountMode==="DEMO"||chartSource==="Aurevia Internal"} quoteOnly={chartQuoteOnly}/>
+                  {chartAssetId?
+                    <LivePriceChart assetId={chartAssetId} candles={liveCandles} quote={(accountMode==="REAL"?cur?.liveQuote:demoChartQuote)||undefined} timeframe={chartTimeframe} onTimeframeChange={setChartTimeframe} onBuy={()=>{setSide('BUY');orderTicketRef.current?.scrollIntoView({behavior:'smooth',block:'start'})}} onSell={()=>{setSide('SELL');orderTicketRef.current?.scrollIntoView({behavior:'smooth',block:'start'})}} source={chartSource} historyStale={chartHistoryStale} loading={chartLoading} error={dismissedChartError?'':chartError} quoteOnly={chartQuoteOnly}/>
                     :<div className="trade-chart-unavailable" role="status"><span>{chartError||"Provider market data is unavailable for this instrument."}</span></div>}
                   {savedChartHistory?.cachedAt&&<section className="account-callout mt-3" aria-label="Saved market history">
                     <div className="min-w-0 flex-1">
@@ -797,7 +784,7 @@ export default function Trade() {
               {type !== "MARKET" && <label className="account-label">{type === "STOP" ? translate('stopPrice') : translate('limitPrice')}<input className="input" type="number" min="0.00000001" step="any" inputMode="decimal" required value={price} onChange={(event) => setPrice(event.target.value)} placeholder="0.00"/></label>}
               <div className="trade-estimate" aria-live="polite"><div><span>Available Aurevia wallet · {accountMode} · {accountMode==='REAL'?tradeWalletCurrency:'USD'}</span><b>{availableTradeBalance===null?"Loading…":formatWalletAmount(availableTradeBalance,accountMode==='REAL'?tradeWalletCurrency:'USD')}</b></div>{accountMode==='REAL'&&<><div><span>Reserved {side==='BUY'?'funds':'assets'} · {tradeWalletCurrency}</span><b>{formatWalletAmount(reservedTradeBalance,tradeWalletCurrency)}</b></div><div><span>Available to trade · {tradeWalletCurrency}</span><b>{formatWalletAmount(availableTradeBalance,tradeWalletCurrency)}</b></div>{side==='SELL'&&<div><span>Available quantity to sell</span><b>{availableSellQuantity.toLocaleString(undefined,{maximumFractionDigits:8})} {tradeWalletCurrency}</b></div>}<div><span>Provider {side==='BUY'?'ask':'bid'} · internal simulated price</span><b>{formatWalletAmount(estimatedPrice,selectedQuoteCurrency)}</b></div></>}<div><span>{side==='BUY'?'Estimated required funds':'Estimated net proceeds'} · {accountMode==='REAL'?selectedQuoteCurrency:'USD'}</span><b>{formatWalletAmount(estimatedTradeValue,accountMode==='REAL'?selectedQuoteCurrency:'USD')}</b></div><div><span>{translate('estimatedFee')}</span><b>{cur?.takerFee===undefined?"Not configured":formatWalletAmount(estimatedFee,accountMode==='REAL'?selectedQuoteCurrency:'USD')}</b></div></div>
               <p className="trade-estimate-note">{accountMode==='REAL'?"Orders use Aurevia's internal simulated trading engine; no external exchange order is placed.":'Quotes, order matching, positions, and P/L are for practice and isolated to your DEMO account.'}</p>
-              <button type="submit" disabled={placing||orderOutcomeUnknown||!selected||!cur||!realExecutionQuoteFresh||!Number.isFinite(orderAmountUsd)||(side==="BUY"&&orderAmountUsd<MINIMUM_ORDER_NOTIONAL_USD)||(side==="SELL"&&orderAmountUsd<MINIMUM_ORDER_NOTIONAL_USD&&requestedQuantity<availableSellQuantity)||!requestedQuantity||requestedQuantity>1_000_000_000} className="btn w-full bg-gold text-black disabled:opacity-50">{placing?translate('submittingOrder'):translate('placeOrder',{side})}</button>
+              <button type="submit" disabled={placing||orderOutcomeUnknown||!selected||!cur||!executionQuoteFresh||!Number.isFinite(orderAmountUsd)||(side==="BUY"&&orderAmountUsd<MINIMUM_ORDER_NOTIONAL_USD)||(side==="SELL"&&orderAmountUsd<MINIMUM_ORDER_NOTIONAL_USD&&requestedQuantity<availableSellQuantity)||!requestedQuantity||requestedQuantity>1_000_000_000} className="btn w-full bg-gold text-black disabled:opacity-50">{placing?translate('submittingOrder'):translate('placeOrder',{side})}</button>
               </fieldset>
               {message&&<div className={`trade-message is-${message.kind}`} role={message.kind==='error'?'alert':'status'}><span className="trade-message-icon">{message.kind==='success'?<CheckCircle2 size={17}/>:<AlertCircle size={17}/>}</span><p>{message.text}</p>{orderOutcomeUnknown?<button type="button" className="trade-message-reload" aria-label="Reload and check order status" onClick={()=>window.location.reload()}>Reload</button>:<button type="button" aria-label="Dismiss message" onClick={()=>setMessage(null)}><X size={16}/></button>}</div>}
             </form>

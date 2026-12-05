@@ -6,6 +6,7 @@ export type LiveMarketAsset={
 	name:string;
 	type:MarketAssetType;
 	currency:string;
+	exchange?:string;
 };
 
 export type MarketQuote={
@@ -101,7 +102,7 @@ export type MarketProviderDiagnostic={
 	providerCode?:string;
 };
 export type MarketHistoryDiagnostics={
-	selectedProvider:'Twelve Data'|'Finnhub'|'Alpha Vantage'|'Financial Modeling Prep'|'none';
+	selectedProvider:'Twelve Data'|'Finnhub'|'Alpha Vantage'|'Financial Modeling Prep'|'Binance'|'Yahoo Finance'|'none';
 	providers:Record<string,MarketProviderDiagnostic>;
 };
 
@@ -129,11 +130,11 @@ export function isExternalMarketDataSource(source:string){
 }
 
 export function isMarketExecutionQuoteSource(source:string){
-	return isExternalMarketDataSource(source)||source==='Aurevia Internal';
+	return isExternalMarketDataSource(source);
 }
 
 export function isRealOrderQuoteSource(source:string){
-	return source!=='Aurevia Internal'&&isMarketExecutionQuoteSource(source);
+	return isMarketExecutionQuoteSource(source);
 }
 
 export function filterSupportedMarketAssets<T extends {symbol:string}>(assets:T[]){

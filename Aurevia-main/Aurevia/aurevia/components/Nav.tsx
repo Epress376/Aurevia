@@ -3,7 +3,7 @@ import Link from 'next/link';
 import Image from 'next/image';
 import {useSession,signOut} from 'next-auth/react';
 import {usePathname,useRouter} from 'next/navigation';
-import {ArrowLeft,ArrowLeftRight,ArrowRight,Award,Bell,BookOpen,Bot,BriefcaseBusiness,ChartNoAxesCombined,CreditCard,FileText,HeartHandshake,History,House,Landmark,LayoutDashboard,LineChart,LogOut,Mail,Menu,MoreHorizontal,Newspaper,PhoneCall,Radio,Search,Settings,ShieldCheck,UserRound,Wallet,X} from 'lucide-react';
+import {ArrowLeft,ArrowLeftRight,ArrowRight,Award,Bell,BookOpen,Bot,BriefcaseBusiness,ChartNoAxesCombined,CreditCard,FileText,HeartHandshake,History,House,Landmark,LayoutDashboard,LineChart,LogOut,Mail,Menu,MoreHorizontal,Newspaper,PhoneCall,Radio,Search,Settings,ShieldCheck,Trash2,UserRound,Wallet,X} from 'lucide-react';
 import {useEffect,useRef,useState} from 'react';
 import AureviaIcon from '@/components/AureviaIcon';
 import NotificationBell from '@/components/NotificationBell';
@@ -38,6 +38,7 @@ const moreMenuGroups=[
  ]},
  {title:'Updates & membership',links:[
   {href:'/notifications',label:'Notifications',icon:Bell},
+  {href:'/deleted-items',label:'Delete Station',icon:Trash2},
   {href:'/tier',label:'Tier / membership',icon:Award},
   {href:'/stories',label:'Stories',icon:Radio},
   {href:'/client-stories',label:'Testimonials',icon:HeartHandshake},
@@ -90,6 +91,7 @@ export default function Nav(){
    {href:'/wallet/convert',label:'Currency conversion',group:'Wallet & funding'},
    {href:'/bank',label:'Aurevia Bank',group:'Wallet & funding'},
    {href:'/notifications',label:'Notifications',group:'Account'},
+   {href:'/deleted-items',label:'Delete Station',group:'Account'},
    {href:'/tier',label:'Tier / membership',group:'Account'},
    {href:'/stories',label:'Stories',group:'Explore'},
    {href:'/client-stories',label:'Testimonials',group:'Explore'},

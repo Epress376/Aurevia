@@ -13,9 +13,13 @@ export async function updateActivityVisibility(
   if(source==='notification'){
     const row=await tx.notification.findFirst({where:{id,userId,OR:[{accountMode},{accountMode:null}]},select:{id:true}});
     if(!row)return {eligible:false,reason:'Notification not found for this account mode.'};
-    if(action==='archive'||action==='restore'){
-      const updated=await tx.notification.updateMany({where:{id,userId,OR:[{accountMode},{accountMode:null}],...(action==='restore'?{archivedAt:{not:null}}:{})},data:{archivedAt:action==='archive'?new Date():null}});
+    if(action==='archive'){
+      const updated=await tx.notification.updateMany({where:{id,userId,OR:[{accountMode},{accountMode:null}]},data:{archivedAt:new Date()}});
       return updated.count?{eligible:true,reason:null}:{eligible:false,reason:'Notification is no longer available to update.'};
+    }
+    if(action==='restore'){
+      const updated=await tx.notification.updateMany({where:{id,userId,OR:[{accountMode},{accountMode:null}]},data:{archivedAt:null}});
+      if(!updated.count)return {eligible:false,reason:'Notification is no longer available to update.'};
     }
   }else if(source==='order'){
     const row=await tx.order.findFirst({where:{id,userId,accountMode},select:{id:true,status:true}});
@@ -44,15 +48,6 @@ export async function updateActivityVisibility(
     update:{...(archivedAt!==undefined?{archivedAt}:{}),...(hiddenAt!==undefined?{hiddenAt}:{})},
   });
   return {eligible:true,reason:null};
-}
-
-export async function permanentlyDeleteActivityNotification(tx:Prisma.TransactionClient,userId:string,accountMode:AccountMode,id:string){
-  const where={id,userId,isRead:true,pushOutbox:null,OR:[{accountMode},{accountMode:null}]};
-  const eligible=await tx.notification.findFirst({where,select:{id:true}});
-  if(!eligible)return {eligible:false,reason:'Only read notifications without delivery history in this account mode may be permanently deleted.'};
-  const deleted=await tx.notification.deleteMany({where});
-  if(deleted.count)await tx.activityVisibilityPreference.deleteMany({where:{userId,sourceType:'notification',sourceId:id}});
-  return deleted.count?{eligible:true,reason:null}:{eligible:false,reason:'Notification was changed or removed before deletion.'};
 }
 
 export async function hideEligibleActivityHistory(tx:Prisma.TransactionClient,userId:string,accountMode:AccountMode){

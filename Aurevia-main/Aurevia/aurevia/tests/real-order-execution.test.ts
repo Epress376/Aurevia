@@ -4,6 +4,7 @@ import {beforeEach,describe,expect,it,vi} from 'vitest';
 const mocks=vi.hoisted(()=>({
 	orderFindUnique:vi.fn(),
 	orderUpdate:vi.fn(),
+	userFindUnique:vi.fn(),
 	ledgerAccount:vi.fn(),
 	balance:vi.fn(),
 	treasuryAvailable:vi.fn(),
@@ -36,6 +37,7 @@ vi.mock('@/lib/notifications',()=>({createNotification:mocks.notification}));
 import {executeRealOrderTx} from '@/lib/orders';
 
 const Decimal=Prisma.Decimal;
+const externalQuote=(price:number)=>({price,updatedAt:new Date().toISOString(),source:'Twelve Data'});
 
 function order(side:OrderSide,quantity='2'){
 	return {
@@ -63,6 +65,9 @@ describe('REAL internal simulated order settlement',()=>{
 			const fee=data.fee as {increment:Prisma.Decimal}|undefined;
 			currentOrder={...currentOrder,...data,fee:fee?currentOrder.fee.plus(fee.increment):currentOrder.fee} as ReturnType<typeof order>;
 			return {...currentOrder,executions:[],instrument:currentOrder.instrument};
+		});
+		mocks.userFindUnique.mockResolvedValue({
+			id:'user-1',role:'USER',status:'ACTIVE',accountMode:AccountMode.REAL,accountRestricted:false,bankAccount:null,
 		});
 		mocks.ledgerAccount.mockImplementation(async({where}:{where:{code:string}})=>({id:where.code,currency:where.code.split(':').at(-1)}));
 		mocks.balance.mockImplementation(async(_transaction:unknown,accountId:string)=>new Decimal(accountId.includes('TREASURY')?'1000':accountId.endsWith(':BTC')?'2':'1000'));
@@ -94,6 +99,7 @@ describe('REAL internal simulated order settlement',()=>{
 		mocks.notification.mockResolvedValue(undefined);
 		tx={
 			order:{findUnique:mocks.orderFindUnique,update:mocks.orderUpdate},
+			user:{findUnique:mocks.userFindUnique},
 			ledgerAccount:{findUniqueOrThrow:mocks.ledgerAccount},
 			ledgerTransaction:{create:mocks.ledgerTransactionCreate},
 			$queryRaw:mocks.queryRaw,
@@ -106,8 +112,33 @@ describe('REAL internal simulated order settlement',()=>{
 		} as unknown as Prisma.TransactionClient;
 	});
 
+	it.each([
+		{status:'SUSPENDED',accountRestricted:false},
+		{status:'ACTIVE',accountRestricted:true},
+		{status:'ACTIVE',accountRestricted:false,accountMode:AccountMode.DEMO},
+	])('refuses REAL order execution when the owner account is no longer eligible: %o',async account=>{
+		mocks.userFindUnique.mockResolvedValueOnce({
+			id:'user-1',role:'USER',status:'ACTIVE',accountMode:AccountMode.REAL,accountRestricted:false,bankAccount:null,...account,
+		});
+
+		await expect(executeRealOrderTx(tx,currentOrder.id,externalQuote(80))).rejects.toThrow('ORDER_ACCOUNT_UNAVAILABLE');
+		expect(mocks.ledgerTransactionCreate).not.toHaveBeenCalled();
+		expect(mocks.executionCreate).not.toHaveBeenCalled();
+		expect(currentOrder.status).toBe(OrderStatus.OPEN);
+	});
+
+	it('refuses REAL order execution when the associated bank account is frozen',async()=>{
+		mocks.userFindUnique.mockResolvedValueOnce({
+			id:'user-1',role:'USER',status:'ACTIVE',accountMode:AccountMode.REAL,accountRestricted:false,bankAccount:{status:'FROZEN'},
+		});
+
+		await expect(executeRealOrderTx(tx,currentOrder.id,externalQuote(80))).rejects.toThrow('REAL_BANK_ACCOUNT_UNAVAILABLE');
+		expect(mocks.ledgerTransactionCreate).not.toHaveBeenCalled();
+		expect(mocks.executionCreate).not.toHaveBeenCalled();
+	});
+
 	it('posts a partial buy fill, fee, and matching wallet-backed position',async()=>{
-		await executeRealOrderTx(tx as unknown as Prisma.TransactionClient,currentOrder.id,80,new Decimal(1));
+		await executeRealOrderTx(tx as unknown as Prisma.TransactionClient,currentOrder.id,externalQuote(80),new Decimal(1));
 
 		expect(currentOrder.status).toBe(OrderStatus.PARTIALLY_FILLED);
 		expect(currentOrder.filledQuantity.toString()).toBe('1');
@@ -131,7 +162,7 @@ describe('REAL internal simulated order settlement',()=>{
 			status:'OPEN',quantity:new Decimal(1),entryPrice:new Decimal('100.5'),margin:new Decimal('100.5'),
 			realizedPnl:new Decimal(0),settlementCurrency:'USD',
 		};
-		await executeRealOrderTx(tx as unknown as Prisma.TransactionClient,currentOrder.id,120,new Decimal(1));
+		await executeRealOrderTx(tx as unknown as Prisma.TransactionClient,currentOrder.id,externalQuote(120),new Decimal(1));
 
 		expect(currentOrder.status).toBe(OrderStatus.FILLED);
 		expect(currentPosition?.status).toBe('CLOSED');
@@ -155,7 +186,7 @@ describe('REAL internal simulated order settlement',()=>{
 			status:'OPEN',quantity:new Decimal(1),entryPrice:new Decimal('120.5'),margin:new Decimal('120.5'),
 			realizedPnl:new Decimal(0),settlementCurrency:'USD',
 		};
-		await executeRealOrderTx(tx as unknown as Prisma.TransactionClient,currentOrder.id,80,new Decimal(1));
+		await executeRealOrderTx(tx as unknown as Prisma.TransactionClient,currentOrder.id,externalQuote(80),new Decimal(1));
 
 		expect(currentPosition?.status).toBe('CLOSED');
 		expect((currentPosition?.realizedPnl as Prisma.Decimal).toString()).toBe('-41.3');
@@ -178,7 +209,7 @@ describe('REAL internal simulated order settlement',()=>{
 		};
 		mocks.balance.mockImplementation(async(_transaction:unknown,accountId:string)=>new Decimal(accountId.includes('TREASURY')?'0':accountId.endsWith(':BTC')?'2':'1000'));
 		mocks.treasuryAvailable.mockResolvedValue(new Decimal(0));
-		await expect(executeRealOrderTx(tx as unknown as Prisma.TransactionClient,currentOrder.id,120,new Decimal(1))).rejects.toThrow('INSUFFICIENT_TREASURY_BALANCE');
+		await expect(executeRealOrderTx(tx as unknown as Prisma.TransactionClient,currentOrder.id,externalQuote(120),new Decimal(1))).rejects.toThrow('INSUFFICIENT_TREASURY_BALANCE');
 		expect(mocks.ledgerTransactionCreate).not.toHaveBeenCalled();
 		expect(currentOrder.status).toBe(OrderStatus.OPEN);
 		expect(currentPosition?.status).toBe('OPEN');

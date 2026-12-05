@@ -13,7 +13,7 @@ export default function HomeMarketPreview(){
 	const [flash,setFlash]=useState<'up'|'down'|''>('');
 	const [now,setNow]=useState(0);
 	const [timeframe,setTimeframe]=useState<TimeframeId>('1m');
-	const [history,setHistory]=useState<{symbol:string;candles:MarketCandle[];interval:string;quote:MarketQuote|null;source:string}|null>(null);
+	const [history,setHistory]=useState<{symbol:string;candles:MarketCandle[];interval:string;quote:MarketQuote|null;source:string;isStale?:boolean}|null>(null);
 	const [historyLoading,setHistoryLoading]=useState(false);
 	const [historyError,setHistoryError]=useState('');
 	const [historyRetry,setHistoryRetry]=useState(0);
@@ -54,11 +54,11 @@ export default function HomeMarketPreview(){
 		setHistory(null);setHistoryError('');setHistoryLoading(true);
 		void fetch(`/api/live-markets/${encodeURIComponent(currentId)}?timeframe=${timeframe}`,{cache:'no-store'})
 			.then(async response=>{
-				const result=await response.json() as {candles?:MarketCandle[];interval?:string;quote?:MarketQuote|null;source?:string;error?:string};
+				const result=await response.json() as {candles?:MarketCandle[];interval?:string;quote?:MarketQuote|null;source?:string;isStale?:boolean;error?:string};
 				if(!response.ok)throw new Error(result.error||'Provider chart history is unavailable.');
-				if(!result.source||(!isExternalMarketDataSource(result.source)&&result.source!=='Aurevia Internal'))throw new Error('Market history is unavailable from the provider and internal fallback.');
+				if(!result.source||!isExternalMarketDataSource(result.source))throw new Error('External market history is unavailable.');
 				if(!Array.isArray(result.candles)||!result.candles.length)throw new Error('No provider candles are available for this range.');
-				if(active)setHistory({symbol:currentId,candles:result.candles,interval:result.interval||'1m',quote:result.quote||null,source:result.source});
+				if(active)setHistory({symbol:currentId,candles:result.candles,interval:result.interval||'1m',quote:result.quote||null,source:result.source,isStale:result.isStale});
 			})
 			.catch(error=>{if(active)setHistoryError(error instanceof Error?error.message:'Provider chart history is unavailable.')})
 			.finally(()=>{if(active)setHistoryLoading(false)});
@@ -69,12 +69,12 @@ export default function HomeMarketPreview(){
 	const changePct=current?.change;
 	const changeClass=changePct===undefined?'':changePct>=0?'is-up':'is-down';
 	const ageLabel=updatedAt!==null?`${Math.max(0,Math.round((now-updatedAt)/1000))}s`:'—';
-	const sourceStatus=marketDataStatus==='LIVE'?'LIVE':marketDataStatus==='PARTIAL'?'PARTIAL':marketDataStatus==='INTERNAL'?'DEMO':'UNAVAILABLE';
+	const sourceStatus=marketDataStatus==='AVAILABLE'?'EXTERNAL':marketDataStatus==='PARTIAL'?'PARTIAL':marketDataStatus==='STALE'?'STALE':'UNAVAILABLE';
 
 	return <div className="market-stage is-live" aria-label={translate('marketView')}>
 		<div className="market-stage-top">
 			<div className="market-source"><span className="source-dot"/>Market prices</div>
-			<span className="market-time"><span className={`live-pill ${marketDataStatus==='LIVE'?'is-live':'is-reference'}`}>{sourceStatus}</span> {translate('marketView')} · {ageLabel}</span>
+			<span className="market-time"><span className={`live-pill ${marketDataStatus==='AVAILABLE'?'is-live':'is-reference'}`}>{sourceStatus}</span> {translate('marketView')} · {ageLabel}</span>
 		</div>
 		<div className="market-stage-instrument">
 			<div>
@@ -84,17 +84,14 @@ export default function HomeMarketPreview(){
 			</div>
 			<div className={`market-stage-price ${flash?`flash-${flash}`:''}`} aria-live="polite">
 				{current?current.price.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:current.price<10?4:2}):status==='error'?translate('unavailable'):translate('loading')}
-				<small>{marketDataStatus==='INTERNAL'?'Simulated DEMO price':'Latest price'} · USD{changePct!==undefined&&<em className={changeClass}>{changePct>=0?'+':''}{(changePct*100).toFixed(2)}%</em>}</small>
+				<small>{current?.quote.isStale?'Stale external quote':'External market quote'} · USD{changePct!==undefined&&<em className={changeClass}>{changePct>=0?'+':''}{(changePct*100).toFixed(2)}%</em>}</small>
 			</div>
 		</div>
 		<div className="market-stage-chart">
 			{currentHistory
-				?<>{currentHistory.source==='Aurevia Internal'
-					?<div className="market-chart-source-note" role="status">Provider history is unavailable. These internal candles are simulated reference data, not historical exchange prices.</div>
-					:marketDataStatus==='INTERNAL'&&<div className="market-chart-source-note" role="status">The displayed price is a simulated DEMO reference, not a live quote. The chart shows historical candles from {currentHistory.source}.</div>}
-					<LivePriceChart candles={currentHistory.candles} quote={currentHistory.source==='Aurevia Internal'?currentHistory.quote||undefined:currentQuoteSource&&isExternalMarketDataSource(currentQuoteSource)?current.quote:undefined} timeframe={timeframe} onTimeframeChange={setTimeframe} interval={currentHistory.interval} source={currentHistory.source} loading={historyLoading} error={historyError} allowSimulatedHistory={currentHistory.source==='Aurevia Internal'}/></>
-					:<div className="market-chart-empty" role={historyError?'alert':'status'}>{historyError||'Loading provider market history…'}{marketDataStatus==='INTERNAL'&&<> This simulated DEMO reference price is not a live market quote.</>}{historyError&&<button type="button" className="button-secondary mt-3" onClick={()=>setHistoryRetry(value=>value+1)} disabled={historyLoading}>Retry history</button>}</div>}
-			<div className="chart-axis-labels"><span>{currentHistory?.source==='Aurevia Internal'?'SIMULATED INTERNAL HISTORY':currentHistory?'PROVIDER MARKET DATA':'MARKET HISTORY'}</span><span>{translate('marketFeedLabel')}</span></div>
+				?<LivePriceChart candles={currentHistory.candles} quote={currentQuoteSource&&isExternalMarketDataSource(currentQuoteSource)?current.quote:undefined} timeframe={timeframe} onTimeframeChange={setTimeframe} interval={currentHistory.interval} source={currentHistory.source} historyStale={currentHistory.isStale} loading={historyLoading} error={historyError}/>
+					:<div className="market-chart-empty" role={historyError?'alert':'status'}>{historyError||'Loading provider market history…'}{historyError&&<button type="button" className="button-secondary mt-3" onClick={()=>setHistoryRetry(value=>value+1)} disabled={historyLoading}>Retry history</button>}</div>}
+			<div className="chart-axis-labels"><span>{currentHistory?'PROVIDER MARKET DATA':'MARKET HISTORY'}</span><span>{translate('marketFeedLabel')}</span></div>
 		</div>
 		<div className="market-stage-footer">
 			<div className="market-pair-list" aria-label={translate('marketView')}>
@@ -104,7 +101,7 @@ export default function HomeMarketPreview(){
 				</button>)}
 				{!visibleMarkets.length&&<span className="muted">{'No instruments available'}</span>}
 			</div>
-			<span className="market-feed-status"><span className={`source-dot ${marketDataStatus==='LIVE'?'is-live':''}`}/>{status==='ready'?marketDataStatus==='LIVE'?'Current market prices':marketDataStatus==='PARTIAL'?'Some prices may be stale':marketDataStatus==='INTERNAL'?'Simulated DEMO prices · not live':'Indicative prices':translate('feedStatus',{status:status.toUpperCase()})}</span>
+			<span className="market-feed-status"><span className={`source-dot ${marketDataStatus==='AVAILABLE'?'is-live':''}`}/>{status==='ready'?marketDataStatus==='AVAILABLE'?'External market prices':marketDataStatus==='PARTIAL'?'Some prices are unavailable':marketDataStatus==='STALE'?'Stale external prices':'External prices unavailable':translate('feedStatus',{status:status.toUpperCase()})}</span>
 		</div>
 	</div>;
 }

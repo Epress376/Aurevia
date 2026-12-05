@@ -8,22 +8,41 @@ import {assertFreshQuote,assertMinimumUsdNotional,assertSellableQuantity,average
 import {getDemoAiConfig} from '@/lib/demo-ai-config';
 import {availableWalletAmount,getRealWalletReservations,lockRealWalletCurrencies,roundWalletAmount} from '@/lib/real-wallet-reservations';
 import {LEGACY_EXTERNAL_PROVIDER} from '@/lib/bitcoin-funding';
+import {getServerConfiguration} from '@/lib/config/env';
+import {getMarketAssetForTradingSymbol,isExternalMarketDataSource} from '@/lib/live-market';
+import {getAdditionalMarketProviderKeys,getMarketQuoteWithFallback} from '@/lib/market-data-service';
 
 export type PlaceOrderInput={instrumentId:string;side:OrderSide;type:OrderType;quantity:number;price?:number;stopPrice?:number;expectedPrice:number;observedAt:string};
 
-export type ValidatedExecutionQuote={price:number;updatedAt:string};
+export type ValidatedExecutionQuote={price:number;updatedAt:string;source:string};
 
-/** Resolve the current internal exchange mark used by simulated execution. */
-export async function resolveExecutionQuote(symbol:string):Promise<ValidatedExecutionQuote>{
- const instrument=await db.instrument.findUnique({
-  where:{symbol},
-  select:{enabled:true,price:true,updatedAt:true},
- });
- if(!instrument?.enabled)throw new Error('MARKET_QUOTE_UNAVAILABLE');
- assertFreshQuote(instrument.updatedAt);
- const price=Number(instrument.price);
- if(!Number.isFinite(price)||price<=0)throw new Error('MARKET_QUOTE_UNAVAILABLE');
- return {price,updatedAt:instrument.updatedAt.toISOString()};
+function assertExternalExecutionQuote(quote:ValidatedExecutionQuote){
+ if(!isExternalMarketDataSource(quote.source))throw new Error('MARKET_QUOTE_UNAVAILABLE');
+ assertFreshQuote(quote.updatedAt);
+ if(!Number.isFinite(quote.price)||quote.price<=0)throw new Error('MARKET_QUOTE_UNAVAILABLE');
+}
+
+function assertOrderQuoteMatchesInput(input:PlaceOrderInput,quote:ValidatedExecutionQuote){
+ assertFreshQuote(input.observedAt);
+ assertExternalExecutionQuote(quote);
+ if(!new Prisma.Decimal(input.expectedPrice).equals(new Prisma.Decimal(quote.price))||
+  Math.abs(Date.parse(input.observedAt)-Date.parse(quote.updatedAt))>5_000){
+  throw new Error('STALE_MARKET_QUOTE');
+ }
+}
+
+/** Resolve the fresh external market quote used by Aurevia's internal simulated execution. */
+export async function resolveExecutionQuote(symbol:string,side?:OrderSide):Promise<ValidatedExecutionQuote>{
+ const asset=getMarketAssetForTradingSymbol(symbol);
+ if(!asset)throw new Error('MARKET_QUOTE_UNAVAILABLE');
+ const providers=getAdditionalMarketProviderKeys(getServerConfiguration().marketData);
+ const marketQuote=await getMarketQuoteWithFallback(asset,providers);
+ if(!marketQuote||!isExternalMarketDataSource(marketQuote.source))throw new Error('MARKET_QUOTE_UNAVAILABLE');
+ if(marketQuote.isStale)throw new Error('STALE_MARKET_QUOTE');
+ const sidePrice=side===OrderSide.BUY?marketQuote.ask:side===OrderSide.SELL?marketQuote.bid:undefined;
+ const quote={price:sidePrice??marketQuote.price,updatedAt:marketQuote.updatedAt,source:marketQuote.source};
+ assertExternalExecutionQuote(quote);
+ return quote;
 }
 
 function executable(type:OrderType,side:OrderSide,market:number,price?:number,stopPrice?:number){
@@ -36,12 +55,13 @@ export function matchesOrder(order:Awaited<ReturnType<typeof db.order.findUnique
  return !!order&&order.userId===userId&&order.accountMode===accountMode&&order.instrumentId===input.instrumentId&&order.side===input.side&&order.type===input.type&&order.quantity.equals(input.quantity)&&((order.price===null&&input.price===undefined)||(!!order.price&&order.price.equals(input.price||0)))&&((order.stopPrice===null&&input.stopPrice===undefined)||(!!order.stopPrice&&order.stopPrice.equals(input.stopPrice||0)));
 }
 
-export async function executeOrderTx(tx:Prisma.TransactionClient,orderId:string,fill:number){
+export async function executeOrderTx(tx:Prisma.TransactionClient,orderId:string,quote:ValidatedExecutionQuote){
  const order=await tx.order.findUnique({where:{id:orderId},include:{instrument:true}});
  if(!order||order.status!==OrderStatus.OPEN)throw new Error('ORDER_NOT_OPEN');
  if(order.providerName===LEGACY_EXTERNAL_PROVIDER)throw new Error('EXTERNAL_PROVIDER_ORDER');
  const quantity=order.quantity.minus(order.filledQuantity); if(quantity.lte(0))throw new Error('ORDER_FILLED');
- let fillPrice=new Prisma.Decimal(fill);
+ assertExternalExecutionQuote(quote);
+ let fillPrice=new Prisma.Decimal(quote.price);
  if(fillPrice.lte(0))throw new Error('INVALID_PRICE');
  if(order.accountMode===AccountMode.DEMO){
   const config=getDemoAiConfig();
@@ -87,15 +107,25 @@ export async function executeOrderTx(tx:Prisma.TransactionClient,orderId:string,
  }
  await tx.execution.create({data:{orderId:order.id,accountMode:order.accountMode,quantity,price:fillPrice,fee}});
  const updated=await tx.order.update({where:{id:order.id},data:{filledQuantity:{increment:quantity},averageFillPrice:fillPrice,fee:{increment:fee},status:OrderStatus.FILLED},include:{executions:true,instrument:true}});
- await tx.auditLog.create({data:{actorId:order.userId,action:`${order.accountMode==='DEMO'?'DEMO':'REAL_SIMULATED'}_ORDER_${order.side}_FILLED`,entity:'ORDER',entityId:order.id,metadata:{oldState:OrderStatus.OPEN,newState:OrderStatus.FILLED,accountMode:order.accountMode,simulated:true,instrument:order.instrument.symbol,quantity:quantity.toString(),fillPrice:fillPrice.toString(),fee:fee.toString()}}});
+ await tx.auditLog.create({data:{actorId:order.userId,action:`${order.accountMode==='DEMO'?'DEMO':'REAL_SIMULATED'}_ORDER_${order.side}_FILLED`,entity:'ORDER',entityId:order.id,metadata:{oldState:OrderStatus.OPEN,newState:OrderStatus.FILLED,accountMode:order.accountMode,simulated:true,executionProvider:'AUREVIA_INTERNAL',marketDataProvider:quote.source,marketQuoteTimestamp:quote.updatedAt,marketQuotePrice:quote.price,instrument:order.instrument.symbol,quantity:quantity.toString(),fillPrice:fillPrice.toString(),fee:fee.toString()}}});
  await createNotification(tx,{userId:order.userId,type:NotificationType.TRADE,title:`${order.accountMode} order filled`,message:`Your ${order.side.toLowerCase()} order for ${order.instrument.symbol} filled ${quantity.toString()} at ${fillPrice.toString()} in the internal paper-trading environment.`,dedupeKey:`order:${order.id}:filled`,relatedEntity:'ORDER',relatedId:order.id,actionUrl:'/trade'});
  return updated;
 }
 
-export async function executeRealOrderTx(tx:Prisma.TransactionClient,orderId:string,fill:number,fillQuantity?:Prisma.Decimal,specificPositionId?:string,quoteObservedAt?:string){
+export async function executeRealOrderTx(tx:Prisma.TransactionClient,orderId:string,quote:ValidatedExecutionQuote,fillQuantity?:Prisma.Decimal,specificPositionId?:string){
  const order=await tx.order.findUnique({where:{id:orderId},include:{instrument:true}});
  if(!order||order.accountMode!==AccountMode.REAL||(order.status!==OrderStatus.OPEN&&order.status!==OrderStatus.PARTIALLY_FILLED))throw new Error('ORDER_NOT_OPEN');
  if(order.providerName)throw new Error('EXTERNAL_PROVIDER_ORDER');
+ const user=await tx.user.findUnique({
+  where:{id:order.userId},
+  select:{id:true,role:true,status:true,accountMode:true,accountRestricted:true,bankAccount:{select:{status:true}}},
+ });
+ if(!user||user.role!=='USER'||user.status!=='ACTIVE'||user.accountMode!==AccountMode.REAL||user.accountRestricted){
+  throw new Error('ORDER_ACCOUNT_UNAVAILABLE');
+ }
+ if(user.bankAccount&&(user.bankAccount.status==='FROZEN'||user.bankAccount.status==='CLOSED')){
+  throw new Error('REAL_BANK_ACCOUNT_UNAVAILABLE');
+ }
  const instrument=order.instrument;
  const settlementCurrency=(order.settlementCurrency||instrument.quoteAsset).trim().toUpperCase();
  const baseAsset=instrument.baseAsset.trim().toUpperCase();
@@ -104,14 +134,9 @@ export async function executeRealOrderTx(tx:Prisma.TransactionClient,orderId:str
  const remaining=order.quantity.minus(order.filledQuantity);
  const quantity=fillQuantity??remaining;
  if(!quantity.isFinite()||quantity.lte(0)||quantity.gt(remaining))throw new Error('INVALID_FILL_QUANTITY');
- const fillPrice=new Prisma.Decimal(fill);
+ assertExternalExecutionQuote(quote);
+ const fillPrice=new Prisma.Decimal(quote.price);
  if(!fillPrice.isFinite()||fillPrice.lte(0))throw new Error('INVALID_PRICE');
- if(quoteObservedAt){
-  assertFreshQuote(quoteObservedAt);
- }else{
-  const age=Date.now()-instrument.updatedAt.getTime();
-  if(!Number.isFinite(age)||age < -5_000||age > 30_000)throw new Error('STALE_MARKET_QUOTE');
- }
  await lockRealWalletCurrencies(tx,order.userId,[settlementCurrency,baseAsset]);
  const quoteAccount=await tx.ledgerAccount.findUniqueOrThrow({where:{code:`USER:${order.userId}:${AccountMode.REAL}:${settlementCurrency}`}});
  const baseAccount=await tx.ledgerAccount.findUniqueOrThrow({where:{code:`USER:${order.userId}:${AccountMode.REAL}:${baseAsset}`}});
@@ -229,7 +254,8 @@ export async function executeRealOrderTx(tx:Prisma.TransactionClient,orderId:str
   filledQuantity,averageFillPrice,fee:{increment:fee},status,settlementCurrency,
  },include:{executions:true,instrument:true}});
  await tx.auditLog.create({data:{actorId:order.userId,action:`REAL_SIMULATED_ORDER_${order.side}_FILLED`,entity:'ORDER',entityId:order.id,metadata:{
-  oldState:order.status,newState:status,accountMode:AccountMode.REAL,simulated:true,executionProvider:'AUREVIA_INTERNAL',
+  oldState:order.status,newState:status,accountMode:AccountMode.REAL,simulated:true,executionProvider:'AUREVIA_INTERNAL',marketDataProvider:quote.source,
+  marketQuotePrice:quote.price,marketQuoteTimestamp:quote.updatedAt,
   instrument:instrument.symbol,baseAsset,settlementCurrency,quantity:quantity.toString(),fillPrice:fillPrice.toString(),fee:fee.toString(),
  } }});
  await createNotification(tx,{userId:order.userId,type:NotificationType.TRADE,title:`REAL simulated order ${status.toLowerCase().replaceAll('_',' ')}`,message:`Your ${order.side.toLowerCase()} order for ${instrument.symbol} was filled ${quantity.toString()} at ${fillPrice.toString()} ${settlementCurrency} in Aurevia's internal simulated trading engine. No external exchange order was placed.`,dedupeKey:`real-order:${order.id}:${filledQuantity.toString()}`,relatedEntity:'ORDER',relatedId:order.id,actionUrl:'/orders'});
@@ -249,11 +275,10 @@ export async function placeRealOrder(userId:string,input:PlaceOrderInput,idempot
  assertFreshQuote(input.observedAt);
  const instrumentForQuote=await db.instrument.findUnique({where:{id:input.instrumentId},select:{symbol:true}});
  if(!instrumentForQuote)throw new Error('INSTRUMENT_UNAVAILABLE');
- const quote=options.validatedQuote??await resolveExecutionQuote(instrumentForQuote.symbol);
- assertFreshQuote(quote.updatedAt);
+ const quote=options.validatedQuote??await resolveExecutionQuote(instrumentForQuote.symbol,input.side);
+ assertExternalExecutionQuote(quote);
  if(options.requireExpectedPriceMatch){
-  if(!new Prisma.Decimal(input.expectedPrice).equals(new Prisma.Decimal(quote.price)))throw new Error('STALE_MARKET_QUOTE');
-  if(Math.abs(Date.parse(input.observedAt)-Date.parse(quote.updatedAt))>5_000)throw new Error('STALE_MARKET_QUOTE');
+  assertOrderQuoteMatchesInput(input,quote);
  }
  const create=()=>db.$transaction(async tx=>{
   const prior=await tx.order.findUnique({where:{idempotencyKey},include:{executions:true,instrument:true}});
@@ -302,15 +327,15 @@ export async function placeRealOrder(userId:string,input:PlaceOrderInput,idempot
    providerReservedAmount:reservedAmount,settlementCurrency,
   },include:{executions:true,instrument:true}});
   await tx.auditLog.create({data:{actorId:userId,action:'REAL_SIMULATED_ORDER_SUBMITTED',entity:'ORDER',entityId:order.id,metadata:{
-   newState:OrderStatus.OPEN,accountMode:AccountMode.REAL,simulated:true,executionProvider:'AUREVIA_INTERNAL',
+   newState:OrderStatus.OPEN,accountMode:AccountMode.REAL,simulated:true,executionProvider:'AUREVIA_INTERNAL',marketDataProvider:quote.source,
    instrument:instrument.symbol,baseAsset,settlementCurrency,side:input.side,type:input.type,
    quantity:order.quantity.toString(),expectedPrice:input.expectedPrice,observedAt:input.observedAt,
-   internalExchangePrice:quote.price,internalExchangeTimestamp:quote.updatedAt,
+   marketQuotePrice:quote.price,marketQuoteTimestamp:quote.updatedAt,
    reservedAmount:reservedAmount?.toString()??null,reservationCurrency:input.side===OrderSide.BUY?settlementCurrency:baseAsset,
   }}});
   await createNotification(tx,{userId,type:NotificationType.TRADE,title:'REAL simulated order submitted',message:`Your ${input.side.toLowerCase()} ${input.type.toLowerCase()} order for ${instrument.symbol} was submitted to Aurevia's internal simulated trading engine. No external exchange order will be placed.`,dedupeKey:`real-order:${order.id}:submitted`,relatedEntity:'ORDER',relatedId:order.id,actionUrl:'/orders'});
   if(!executable(input.type,input.side,market,input.price,input.stopPrice))return order;
-  return executeRealOrderTx(tx,order.id,market,quantity,undefined,quote.updatedAt);
+  return executeRealOrderTx(tx,order.id,quote,quantity);
  },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable,maxWait:5_000,timeout:15_000});
  try{return await create();}
  catch(error){
@@ -344,22 +369,27 @@ export async function closeSimulatedPositionTx(tx:Prisma.TransactionClient,userI
    if(previousRealClose.userId!==userId||previousRealClose.accountMode!==AccountMode.REAL||previousRealClose.providerName)throw new Error('IDEMPOTENCY_KEY_REUSED');
    return tx.position.findUniqueOrThrow({where:{id:positionId}});
   }
-  const quote=validatedQuote??await resolveExecutionQuote(position.instrument.symbol);
+  const quote=validatedQuote??await resolveExecutionQuote(position.instrument.symbol,OrderSide.SELL);
+  assertExternalExecutionQuote(quote);
   const settlementCurrency=(position.settlementCurrency||position.instrument.quoteAsset).trim().toUpperCase();
   const closingOrder=await tx.order.create({data:{
    userId,instrumentId:position.instrumentId,accountMode:AccountMode.REAL,side:OrderSide.SELL,type:OrderType.MARKET,
    status:OrderStatus.OPEN,quantity:position.quantity,filledQuantity:0,idempotencyKey:realCloseKey,settlementCurrency,
   }});
-  await executeRealOrderTx(tx,closingOrder.id,quote.price,position.quantity,position.id,quote.updatedAt);
+  await executeRealOrderTx(tx,closingOrder.id,quote,position.quantity,position.id);
   const closed=await tx.position.findUniqueOrThrow({where:{id:position.id}});
   await tx.auditLog.create({data:{actorId,action:`REAL_SIMULATED_POSITION_${actorId===userId?'CLOSED':'ADMIN_CLOSED'}`,entity:'POSITION',entityId:position.id,metadata:{
    accountMode:AccountMode.REAL,simulated:true,symbol:position.instrument.symbol,quantity:position.quantity.toString(),
-   exitPrice:quote.price.toString(),internalExchangeTimestamp:quote.updatedAt,settlementCurrency,closingOrderId:closingOrder.id,
+   exitPrice:quote.price.toString(),executionProvider:quote.source,marketQuoteTimestamp:quote.updatedAt,settlementCurrency,closingOrderId:closingOrder.id,
   }}});
   return closed;
  }
- const price=position.instrument.price;
- if(price.lte(0))throw new Error('INVALID_PRICE');
+ const quote=validatedQuote??await resolveExecutionQuote(
+  position.instrument.symbol,
+  position.side===OrderSide.BUY?OrderSide.SELL:OrderSide.BUY,
+ );
+ assertExternalExecutionQuote(quote);
+ const price=new Prisma.Decimal(quote.price);
  const userAccount=await ensureUserLedger(tx,userId,position.accountMode);
  let pnl:Prisma.Decimal;
  let fee=new Prisma.Decimal(0);
@@ -394,8 +424,8 @@ export async function closeSimulatedPositionTx(tx:Prisma.TransactionClient,userI
  }});
  await tx.execution.create({data:{orderId:closingOrder.id,accountMode:position.accountMode,quantity:position.quantity,price,fee}});
  const closed=await tx.position.update({where:{id:position.id},data:{status:'CLOSED',closedAt:new Date(),margin:0,realizedPnl:{increment:pnl}}});
- await tx.auditLog.create({data:{actorId,action:`${position.accountMode}_SIMULATED_POSITION_${actorId===userId?'CLOSED':'ADMIN_CLOSED'}`,entity:'POSITION',entityId:position.id,metadata:{accountMode:position.accountMode,simulated:true,symbol:position.instrument.symbol,quantity:position.quantity.toString(),exitPrice:price.toString(),realizedPnl:pnl.toString(),closingOrderId:closingOrder.id}}});
- await tx.auditLog.create({data:{actorId,action:`${position.accountMode==='DEMO'?'DEMO':'REAL_SIMULATED'}_ORDER_${closingOrder.side}_FILLED`,entity:'ORDER',entityId:closingOrder.id,metadata:{oldState:OrderStatus.OPEN,newState:OrderStatus.FILLED,accountMode:position.accountMode,simulated:true,positionId:position.id,instrument:position.instrument.symbol,quantity:position.quantity.toString(),fillPrice:price.toString(),fee:fee.toString()}}});
+ await tx.auditLog.create({data:{actorId,action:`${position.accountMode}_SIMULATED_POSITION_${actorId===userId?'CLOSED':'ADMIN_CLOSED'}`,entity:'POSITION',entityId:position.id,metadata:{accountMode:position.accountMode,simulated:true,symbol:position.instrument.symbol,quantity:position.quantity.toString(),exitPrice:price.toString(),executionProvider:'AUREVIA_INTERNAL',marketDataProvider:quote.source,marketQuoteTimestamp:quote.updatedAt,realizedPnl:pnl.toString(),closingOrderId:closingOrder.id}}});
+ await tx.auditLog.create({data:{actorId,action:`${position.accountMode==='DEMO'?'DEMO':'REAL_SIMULATED'}_ORDER_${closingOrder.side}_FILLED`,entity:'ORDER',entityId:closingOrder.id,metadata:{oldState:OrderStatus.OPEN,newState:OrderStatus.FILLED,accountMode:position.accountMode,simulated:true,positionId:position.id,instrument:position.instrument.symbol,quantity:position.quantity.toString(),fillPrice:price.toString(),marketDataProvider:quote.source,marketQuoteTimestamp:quote.updatedAt,fee:fee.toString()}}});
  await createNotification(tx,{userId,type:NotificationType.TRADE,title:`${position.accountMode} position closed`,message:`Your ${position.instrument.symbol} position was closed by an internal ${position.accountMode==='DEMO'?'DEMO':'PAPER'} ${closingOrder.side.toLowerCase()} order. No external order was placed.`,dedupeKey:`order:${closingOrder.id}:filled`,relatedEntity:'ORDER',relatedId:closingOrder.id,actionUrl:'/trade'});
  return closed;
 }
@@ -406,42 +436,50 @@ export async function placeOrder(userId:string,accountMode:AccountMode,input:Pla
  if(!Number.isFinite(input.expectedPrice)||input.expectedPrice<=0)throw new Error('INVALID_PRICE');
  if(input.type===OrderType.LIMIT&&(!Number.isFinite(input.price)||Number(input.price)<=0))throw new Error('LIMIT_PRICE_REQUIRED');
  if(input.type===OrderType.STOP&&(!Number.isFinite(input.stopPrice)||Number(input.stopPrice)<=0))throw new Error('STOP_PRICE_REQUIRED');
+ const priorOrder=await db.order.findUnique({where:{idempotencyKey},include:{executions:true,instrument:true}});
+ if(priorOrder){
+  if(!matchesOrder(priorOrder,userId,accountMode,input))throw new Error('IDEMPOTENCY_KEY_REUSED');
+  return priorOrder;
+ }
+ const instrumentForQuote=await db.instrument.findUnique({where:{id:input.instrumentId},select:{symbol:true}});
+ if(!instrumentForQuote)throw new Error('INSTRUMENT_UNAVAILABLE');
+ const quote=await resolveExecutionQuote(instrumentForQuote.symbol,input.side);
+ assertOrderQuoteMatchesInput(input,quote);
  const create=()=>db.$transaction(async tx=>{
    const activeUser=await tx.user.findUnique({where:{id:userId},select:{accountMode:true,status:true,role:true}});
    if(!activeUser||activeUser.status!=='ACTIVE'||activeUser.role!=='USER')throw new Error('ORDER_ACCOUNT_UNAVAILABLE');
    if(activeUser.accountMode!==accountMode)throw new Error('ACCOUNT_MODE_CHANGED');
    const prior=await tx.order.findUnique({where:{idempotencyKey},include:{executions:true,instrument:true}});
    if(prior){if(!matchesOrder(prior,userId,accountMode,input))throw new Error('IDEMPOTENCY_KEY_REUSED');return prior;}
-   assertFreshQuote(input.observedAt);
    const inst=await tx.instrument.findUnique({where:{id:input.instrumentId}}); if(!inst||!inst.enabled)throw new Error('INSTRUMENT_UNAVAILABLE');
-   if(inst.updatedAt.getTime()>Date.now()+5_000)throw new Error('STALE_MARKET_QUOTE');
-   if(accountMode===AccountMode.DEMO&&Date.now()-inst.updatedAt.getTime()>getDemoAiConfig().maxQuoteAgeMs)throw new Error('STALE_MARKET_QUOTE');
-   const market=Number(inst.price); const price=input.price===undefined?undefined:Number(input.price); const stop=input.stopPrice===undefined?undefined:Number(input.stopPrice);
+   assertOrderQuoteMatchesInput(input,quote);
+   const market=quote.price; const marketDecimal=new Prisma.Decimal(market);
+   const price=input.price===undefined?undefined:Number(input.price); const stop=input.stopPrice===undefined?undefined:Number(input.stopPrice);
    const quantity=new Prisma.Decimal(input.quantity);
    if(accountMode===AccountMode.DEMO&&input.side===OrderSide.BUY){
     const config=getDemoAiConfig();
     const existingPosition=await tx.position.findFirst({where:{userId,instrumentId:inst.id,accountMode,status:'OPEN',side:OrderSide.BUY},select:{quantity:true}});
-    const currentExposure=(existingPosition?.quantity??new Prisma.Decimal(0)).mul(inst.price);
+    const currentExposure=(existingPosition?.quantity??new Prisma.Decimal(0)).mul(marketDecimal);
     const executionCostBps=config.slippageBps+config.spreadBps/2;
-    const proposedExecutionPrice=inst.price.mul(new Prisma.Decimal(1).plus(new Prisma.Decimal(executionCostBps).div(10_000)));
+    const proposedExecutionPrice=marketDecimal.mul(new Prisma.Decimal(1).plus(new Prisma.Decimal(executionCostBps).div(10_000)));
     const proposedExposure=new Prisma.Decimal(input.quantity).mul(proposedExecutionPrice);
     if(currentExposure.plus(proposedExposure).gt(config.maxPositionUsd))throw new Error('DEMO_POSITION_LIMIT');
    }
    if(input.side===OrderSide.BUY){
-    assertMinimumUsdNotional(quantity,inst.price);
+    assertMinimumUsdNotional(quantity,marketDecimal);
    }else{
     const position=await tx.position.findFirst({where:{userId,instrumentId:inst.id,accountMode,status:'OPEN',side:OrderSide.BUY}});
     const reservations=await tx.order.aggregate({where:{userId,instrumentId:inst.id,accountMode,side:OrderSide.SELL,status:OrderStatus.OPEN},_sum:{quantity:true}});
     const owned=position?.quantity??new Prisma.Decimal(0);
     const reserved=reservations._sum.quantity??new Prisma.Decimal(0);
     assertSellableQuantity(owned,reserved,quantity);
-    if(!owned.minus(reserved).eq(quantity))assertMinimumUsdNotional(quantity,inst.price);
+    if(!owned.minus(reserved).eq(quantity))assertMinimumUsdNotional(quantity,marketDecimal);
    }
   const order=await tx.order.create({data:{userId,instrumentId:inst.id,accountMode,side:input.side,type:input.type,quantity:input.quantity,price,stopPrice:stop,idempotencyKey,status:OrderStatus.OPEN}});
-  await tx.auditLog.create({data:{actorId:userId,action:`${accountMode}_SIMULATED_ORDER_SUBMITTED`,entity:'ORDER',entityId:order.id,metadata:{newState:OrderStatus.OPEN,accountMode,simulated:true,instrumentId:inst.id,side:input.side,type:input.type,quantity:order.quantity.toString(),expectedPrice:input.expectedPrice,observedAt:input.observedAt}}});
+  await tx.auditLog.create({data:{actorId:userId,action:`${accountMode}_SIMULATED_ORDER_SUBMITTED`,entity:'ORDER',entityId:order.id,metadata:{newState:OrderStatus.OPEN,accountMode,simulated:true,executionProvider:quote.source,marketQuotePrice:quote.price,marketQuoteTimestamp:quote.updatedAt,instrumentId:inst.id,side:input.side,type:input.type,quantity:order.quantity.toString(),expectedPrice:input.expectedPrice,observedAt:input.observedAt}}});
   await createNotification(tx,{userId,type:NotificationType.TRADE,title:`${accountMode} order submitted`,message:`Your ${input.side.toLowerCase()} ${input.type.toLowerCase()} order for ${inst.symbol} was submitted to the internal paper-trading engine.`,dedupeKey:`order:${order.id}:submitted`,relatedEntity:'ORDER',relatedId:order.id,actionUrl:'/trade'});
    if(!executable(input.type,input.side,market,price,stop))return order;
-   return executeOrderTx(tx,order.id,market);
+   return executeOrderTx(tx,order.id,quote);
  },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable,maxWait:5_000,timeout:15_000});
  try{return await create();}
  catch(error){
@@ -457,20 +495,11 @@ export async function placeOrder(userId:string,accountMode:AccountMode,input:Pla
 export async function processOpenOrders(){
  const orders=await db.order.findMany({where:{status:{in:[OrderStatus.OPEN,OrderStatus.PARTIALLY_FILLED]},providerName:null,accountMode:{in:[AccountMode.DEMO,AccountMode.REAL]}},include:{instrument:true},take:500,orderBy:{createdAt:'asc'}});
  for(const o of orders){
-   let p=Number(o.instrument.price);
-   let quoteTimestamp:string|undefined;
-   if(o.accountMode===AccountMode.REAL){
-    try{
-     const quote=await resolveExecutionQuote(o.instrument.symbol);
-     p=quote.price;
-     quoteTimestamp=quote.updatedAt;
-    }catch{
-     continue;
-    }
-   }
-   const hit=executable(o.type,o.side,p,o.price===null?undefined:Number(o.price),o.stopPrice===null?undefined:Number(o.stopPrice));
+   let quote:ValidatedExecutionQuote;
+   try{quote=await resolveExecutionQuote(o.instrument.symbol,o.side)}catch{continue}
+   const hit=executable(o.type,o.side,quote.price,o.price===null?undefined:Number(o.price),o.stopPrice===null?undefined:Number(o.stopPrice));
    if(!hit)continue;
-  try{await db.$transaction(tx=>o.accountMode===AccountMode.REAL?executeRealOrderTx(tx,o.id,p,undefined,undefined,quoteTimestamp):executeOrderTx(tx,o.id,p),{isolationLevel:Prisma.TransactionIsolationLevel.Serializable,maxWait:5_000,timeout:15_000});}
-  catch(e){if(e instanceof Error&&['INSUFFICIENT_SIMULATED_BALANCE','INSUFFICIENT_REAL_WALLET_COLLATERAL','INSUFFICIENT_POSITION','ORDER_NOT_OPEN','ORDER_FILLED'].includes(e.message))await db.$transaction(async tx=>{const rejected=await tx.order.updateMany({where:{id:o.id,status:{in:[OrderStatus.OPEN,OrderStatus.PARTIALLY_FILLED]}},data:{status:OrderStatus.REJECTED}});if(rejected.count){await tx.auditLog.create({data:{actorId:o.userId,action:`${o.accountMode}_SIMULATED_ORDER_REJECTED`,entity:'ORDER',entityId:o.id,metadata:{oldState:o.status,newState:OrderStatus.REJECTED,accountMode:o.accountMode,simulated:true,reason:e.message}}});await createNotification(tx,{userId:o.userId,type:NotificationType.TRADE,title:`${o.accountMode} order rejected`,message:`Your ${o.side.toLowerCase()} order for ${o.instrument.symbol} was rejected in the ${o.accountMode===AccountMode.DEMO?'DEMO':'REAL'} account. Any completed partial fills remain recorded in your Aurevia wallet.`,dedupeKey:`order:${o.id}:rejected`,relatedEntity:'ORDER',relatedId:o.id,actionUrl:'/trade'});}});}
+  try{await db.$transaction(tx=>o.accountMode===AccountMode.REAL?executeRealOrderTx(tx,o.id,quote):executeOrderTx(tx,o.id,quote),{isolationLevel:Prisma.TransactionIsolationLevel.Serializable,maxWait:5_000,timeout:15_000});}
+  catch(e){if(e instanceof Error&&['INSUFFICIENT_SIMULATED_BALANCE','INSUFFICIENT_REAL_WALLET_COLLATERAL','INSUFFICIENT_POSITION','ORDER_ACCOUNT_UNAVAILABLE','REAL_BANK_ACCOUNT_UNAVAILABLE','ORDER_NOT_OPEN','ORDER_FILLED'].includes(e.message))await db.$transaction(async tx=>{const rejected=await tx.order.updateMany({where:{id:o.id,status:{in:[OrderStatus.OPEN,OrderStatus.PARTIALLY_FILLED]}},data:{status:OrderStatus.REJECTED}});if(rejected.count){await tx.auditLog.create({data:{actorId:o.userId,action:`${o.accountMode}_SIMULATED_ORDER_REJECTED`,entity:'ORDER',entityId:o.id,metadata:{oldState:o.status,newState:OrderStatus.REJECTED,accountMode:o.accountMode,simulated:true,reason:e.message}}});await createNotification(tx,{userId:o.userId,type:NotificationType.TRADE,title:`${o.accountMode} order rejected`,message:`Your ${o.side.toLowerCase()} order for ${o.instrument.symbol} was rejected in the ${o.accountMode===AccountMode.DEMO?'DEMO':'REAL'} account. Any completed partial fills remain recorded in your Aurevia wallet.`,dedupeKey:`order:${o.id}:rejected`,relatedEntity:'ORDER',relatedId:o.id,actionUrl:'/trade'});}});}
  }
 }

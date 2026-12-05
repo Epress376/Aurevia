@@ -206,3 +206,63 @@ export class FinancialModelingPrepMarketProvider{
 		return candlesFromRows(data,{time:'date',open:'open',high:'high',low:'low',close:'close',volume:'volume'});
 	}
 }
+
+const binanceSymbols:Record<string,string>={BTC:'BTCUSDT',ETH:'ETHUSDT'};
+const binanceIntervals:Record<string,string>={
+	'1m':'1m','3m':'3m','5m':'5m','15m':'15m','30m':'30m','1h':'1h','4h':'4h',
+	'1d':'1d','1wk':'1w','1mo':'1M',
+};
+
+export function supportsBinanceHistoryAsset(asset:LiveMarketAsset){
+	const symbol=binanceSymbols[asset.id.toUpperCase()];
+	const ticker=asset.ticker.replace(/[^A-Z0-9]/giu,'').toUpperCase();
+	return asset.type==='CRYPTO'&&asset.currency==='USDT'&&!!symbol&&ticker===symbol;
+}
+
+export class BinanceMarketProvider{
+	readonly name='Binance';
+	constructor(private readonly options:ProviderOptions){}
+
+	async getHistory(asset:LiveMarketAsset,from:string,to:string,interval:string):Promise<MarketCandle[]>{
+		const symbol=binanceSymbols[asset.id.toUpperCase()];
+		const providerInterval=binanceIntervals[interval];
+		if(!supportsBinanceHistoryAsset(asset)||!symbol||!providerInterval){
+			throw new Error('Binance does not support this instrument and candle interval.');
+		}
+		const startTime=Date.parse(from),endTime=Date.parse(to);
+		if(!Number.isFinite(startTime)||!Number.isFinite(endTime)||startTime>=endTime){
+			throw new Error('Binance candle range is invalid.');
+		}
+		const candles:MarketCandle[]=[];
+		let cursor=startTime;
+		for(let page=0;page<6&&cursor<endTime;page++){
+			const url=new URL('https://data-api.binance.vision/api/v3/klines');
+			url.search=new URLSearchParams({
+				symbol,interval:providerInterval,startTime:String(cursor),endTime:String(endTime),limit:'1000',
+			}).toString();
+			const data=await requestMarketProviderJson(
+				this.name,url.toString(),this.options.fetcher,
+				this.options.apiKey?{'X-MBX-APIKEY':this.options.apiKey}:{},
+			);
+			if(!Array.isArray(data))throw new MarketProviderHttpError(this.name,undefined,'INVALID_PROVIDER_RESPONSE');
+			if(!data.length)break;
+			const pageCandles=data.flatMap(row=>{
+				if(!Array.isArray(row)||row.length<6)return [];
+				const [time,open,high,low,close,volume]=row;
+				if(typeof time!=='number'||!Number.isFinite(time))return [];
+				return candlesFromRows([{
+					time:new Date(time).toISOString(),open,high,low,close,volume,
+				}],{time:'time',open:'open',high:'high',low:'low',close:'close',volume:'volume'});
+			});
+			if(pageCandles.length!==data.length){
+				throw new MarketProviderHttpError(this.name,undefined,'INVALID_PROVIDER_RESPONSE');
+			}
+			candles.push(...pageCandles);
+			const lastTime=(data[data.length-1] as unknown[])[0];
+			if(typeof lastTime!=='number'||lastTime<cursor)throw new MarketProviderHttpError(this.name,undefined,'INVALID_PROVIDER_RESPONSE');
+			cursor=lastTime+1;
+			if(data.length<1000)break;
+		}
+		return candles;
+	}
+}

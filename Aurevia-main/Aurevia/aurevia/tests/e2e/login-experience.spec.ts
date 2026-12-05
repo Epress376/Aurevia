@@ -14,7 +14,7 @@ test('sign-in experience remains responsive and exposes the existing account con
 	await expect(card.getByRole('link',{name:'Forgot password?'})).toHaveAttribute('href','/forgot-password');
 	await expect(card.getByRole('link',{name:'Create an account'})).toHaveAttribute('href','/register');
 
-	for(const width of [320,375,390,412,430,768,1024,1440,1920]){
+	for(const width of [320,360,375,390,412,430,768,1024,1280,1440,1920]){
 		await page.setViewportSize({width,height:width<600?844:900});
 		expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),`horizontal overflow at ${width}px`).toBe(true);
 		await expect(card.getByLabel('Password',{exact:true})).toBeVisible();
