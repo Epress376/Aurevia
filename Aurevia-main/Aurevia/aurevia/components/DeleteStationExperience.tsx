@@ -7,11 +7,11 @@ import type {ActivityCategory,ActivityRecord} from '@/lib/activity';
 
 type ActivityData={items:ActivityRecord[];total:number;hasMore:boolean};
 type ActivityResponse={data:ActivityData;categoryLabel:string;accountMode:'DEMO'|'REAL'};
-const categories:ActivityCategory[]=['all','trade','personal-trade','investment','deposit','withdrawal','order','position','account','security'];
+const categories:ActivityCategory[]=['all','trade','personal-trade','investment','deposit','withdrawal','order','position','account','security','login-history'];
 const categoryLabels:Record<ActivityCategory,string>={
 	all:'All types',trade:'Trades','personal-trade':'Personal trades',investment:'Investments',
 	deposit:'Deposits',withdrawal:'Withdrawals',order:'Orders',position:'Positions',
-	account:'Account activity',security:'Security',
+	account:'Account activity',security:'Security','login-history':'Login history',
 };
 
 export default function DeleteStationExperience(){

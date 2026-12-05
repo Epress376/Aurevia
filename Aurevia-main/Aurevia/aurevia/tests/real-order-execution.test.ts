@@ -117,9 +117,10 @@ describe('REAL internal simulated order settlement',()=>{
 		{status:'ACTIVE',accountRestricted:true},
 		{status:'ACTIVE',accountRestricted:false,accountMode:AccountMode.DEMO},
 	])('refuses REAL order execution when the owner account is no longer eligible: %o',async account=>{
-		mocks.userFindUnique.mockResolvedValueOnce({
-			id:'user-1',role:'USER',status:'ACTIVE',accountMode:AccountMode.REAL,accountRestricted:false,bankAccount:null,...account,
-		});
+		const user=Object.assign({
+			id:'user-1',role:'USER',status:'ACTIVE',accountMode:AccountMode.REAL,accountRestricted:false,bankAccount:null,
+		},account);
+		mocks.userFindUnique.mockResolvedValueOnce(user);
 
 		await expect(executeRealOrderTx(tx,currentOrder.id,externalQuote(80))).rejects.toThrow('ORDER_ACCOUNT_UNAVAILABLE');
 		expect(mocks.ledgerTransactionCreate).not.toHaveBeenCalled();

@@ -2443,6 +2443,9 @@ test('REAL funding remains internal and orders fail closed without market data',
 	const walletBeforeUnavailableOrder=await page.request.get('/api/wallet').then(response=>response.json());
 	const ordersBeforeUnavailableOrder=await page.request.get('/api/orders').then(response=>response.json());
 	const positionsBeforeUnavailableOrder=await page.request.get('/api/positions').then(response=>response.json());
+	const appleInstrument=await db.instrument.findUniqueOrThrow({
+		where:{symbol:'AAPL'},select:{id:true,price:true,updatedAt:true},
+	});
 	const unavailableOrder=await page.request.post('/api/orders',{headers:{'Idempotency-Key':randomUUID()},data:{
 		instrumentId:appleInstrument.id,side:'BUY',type:'MARKET',quantity:1,
 		expectedPrice:Number(appleInstrument.price),observedAt:appleInstrument.updatedAt.toISOString(),
